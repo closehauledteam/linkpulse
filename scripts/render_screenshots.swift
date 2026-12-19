@@ -134,7 +134,7 @@ struct ScreenshotRenderer {
             manualHomeInterfaces: []
         )
 
-        demoSettings.wireless = WirelessSettings(enabled: true, deviceName: "Home-5G")
+        demoSettings.backups = [.device("usb:iphone"), .wifi(.init(enabled: true, deviceName: "Home-5G"))]
         wifiChannel.uploadMbps = 12.5
         wifiChannel.lastUploadTestAt = now
         wifiChannel.speedHistory = [ChartPoint(timestamp: now, value: 48.2)]

@@ -2,6 +2,7 @@ import Foundation
 
 func testTransferPolicy() {
     testMenuBarState()
+    testBackupSettings()
     let now = Date(timeIntervalSinceReferenceDate: 700_000_000)
     var config = AppSettings.default
     config.homeWiFiSSID = "TP-Link_AFAC"
@@ -88,8 +89,8 @@ func testTransferPolicy() {
     let slow = home(100, 1)
     var selected = config
     selected.routingPolicy = .preferHome
-    selected.wireless = .init(enabled: true, deviceID: HotspotDevice.savedNetworkID,
-                              deviceName: "Backup Wi-Fi", retryMinutes: 5)
+    let namedWiFi = BackupTarget.wifi(.init(deviceName: "Backup Wi-Fi"))
+    selected.backups.append(namedWiFi)
     var ethernet = makeChannel(iface: "en6", service: "Ethernet", kind: .ethernet,
                                isActive: false, score: 100, speed: 500)
     var android = makeChannel(iface: "en7", service: "Android USB", kind: .androidUSB,
@@ -98,50 +99,61 @@ func testTransferPolicy() {
     android.lastProbeAt = now
     let allFresh: Set<String> = ["en0", "en5", "en6", "en7"]
     selected.links[ethernet.policyKey, default: LinkPolicy()].priority = 5
-    for mode in [BackupMode.automatic, .wifi] {
-        selected.backupMode = mode
-        expect(selected.wirelessReady, "Configured Wi-Fi is available in automatic and Wi-Fi modes")
-        var incomplete = selected
-        incomplete.wireless.enabled = false
-        expect(!incomplete.wirelessReady, "Disabled wireless backup stays inactive")
-        incomplete = selected
-        incomplete.homeWiFiSSID = ""
-        expect(!incomplete.wirelessReady, "Wireless switching requires an explicit home SSID")
-        incomplete = selected
-        incomplete.wireless.deviceName = ""
-        expect(!incomplete.wirelessReady, "Wireless switching requires an explicit backup SSID")
-    }
-    selected.backupMode = .automatic
+    expect(selected.wirelessReady, "Configured Wi-Fi is available in a list of backups")
+    var incomplete = selected
+    incomplete.backups = [.wifi(.init(enabled: false, deviceName: "Disabled"))]
+    expect(!incomplete.wirelessReady, "Disabled wireless backup stays inactive")
+    incomplete = selected
+    incomplete.homeWiFiSSID = ""
+    expect(!incomplete.wirelessReady, "Wireless switching requires an explicit home SSID")
+    incomplete = selected
+    incomplete.backups = [.wifi(.init(deviceName: ""))]
+    expect(!incomplete.wirelessReady, "Wireless switching requires an explicit backup SSID")
     expect(decision(slow, settings: selected, fresh: allFresh, others: [ethernet]).targetInterface == "en5",
-           "A healthy USB phone takes precedence over higher-scoring Ethernet")
+           "Configured USB takes precedence over unlisted higher-scoring Ethernet")
     expect(decision(slow, backup: ethernet, settings: selected, fresh: allFresh, others: [android]).targetInterface == "en7",
-           "Android USB is preferred regardless of discovery order")
+           "Either phone qualifies for the generic USB entry")
     expect(decision(slow, backup: ethernet, settings: selected, fresh: allFresh).targetInterface == nil,
-           "Automatic mode with an explicit home SSID never silently chooses Ethernet")
-    selected.backupMode = .wifi
+           "An unlisted Ethernet connection is never selected")
+    selected.backups = []
     expect(decision(slow, settings: selected, fresh: allFresh, others: [ethernet, android]).targetInterface == nil,
-           "Wi-Fi mode leaves the handoff to the wireless adapter even with USB and Ethernet present")
-    selected.backupMode = .device
-    selected.backupDevice = "usb:iphone"
-    expect(!selected.wirelessReady, "Device-only mode ignores previously configured wireless backup")
+           "An empty list never uses an unselected backup")
+    selected.backups = [.device("svc:Ethernet"), .device("usb:iphone")]
+    selected.links[phone.policyKey, default: LinkPolicy()].priority = 100
+    expect(ethernet.preferredBackup(over: phone, settings: selected) &&
+           decision(slow, settings: selected, fresh: allFresh, others: [ethernet]).targetInterface == "en6",
+           "Explicit order overrides USB type and per-link priority")
+    var badEthernet = ethernet
+    badEthernet.httpOK = false
+    expect(decision(slow, settings: selected, fresh: allFresh, others: [badEthernet]).targetInterface == "en5",
+           "A failed first choice yields to the next healthy device")
+    selected.backups.reverse()
+    expect(phone.preferredBackup(over: ethernet, settings: selected) &&
+           decision(slow, settings: selected, fresh: allFresh, others: [ethernet]).targetInterface == "en5",
+           "Reordering devices changes failover order")
+    selected.backups = [namedWiFi]
+    expect(decision(slow, settings: selected, fresh: allFresh, others: [ethernet, android]).targetInterface == nil,
+           "A Wi-Fi-only list leaves the handoff to the wireless adapter even with physical devices present")
+    selected.backups = [.device("usb:iphone")]
+    expect(!selected.wirelessReady, "Removing a Wi-Fi backup excludes it from future selections")
     expect(selected.matchesBackupDevice(phone) && !selected.matchesBackupDevice(android) &&
            !selected.matchesBackupDevice(ethernet), "The iPhone selector matches only iPhone USB")
     expect(decision(slow, settings: selected, fresh: allFresh, others: [ethernet, android]).targetInterface == "en5",
            "Use only the selected iPhone")
     expect(decision(slow, backup: android, settings: selected, fresh: allFresh, others: [ethernet]).targetInterface == nil,
            "An absent selected phone never falls back to another device")
-    selected.backupDevice = "usb:android"
+    selected.backups = [.device("usb:android")]
     expect(selected.matchesBackupDevice(android) && !selected.matchesBackupDevice(phone) &&
            decision(slow, settings: selected, fresh: allFresh, others: [android]).targetInterface == "en7",
            "An explicitly selected Android wins over a higher-scoring iPhone")
-    selected.backupDevice = "svc:Ethernet"
+    selected.backups = [.device("svc:Ethernet")]
     expect(selected.matchesBackupDevice(ethernet) && !selected.matchesBackupDevice(phone) &&
            decision(slow, settings: selected, fresh: allFresh, others: [ethernet]).targetInterface == "en6",
            "Select the exact service policy key when requested")
     let fromDevice = decision(home(15, 5), backup: ethernet, onPhone: true, settings: selected, fresh: allFresh)
     expect(fromDevice.targetInterface == "en0" && fromDevice.isHomeFailback,
-           "Device-only mode allows the recovered home network")
-    selected.backupDevice = "svc:Ether"
+           "A list with only a device allows the recovered home network")
+    selected.backups = [.device("svc:Ether")]
     expect(!selected.matchesBackupDevice(ethernet) &&
            decision(slow, backup: ethernet, settings: selected, fresh: allFresh).targetInterface == nil,
            "A partial service key cannot authorize a different backup")
@@ -202,7 +214,9 @@ func testTransferPolicy() {
     expect(!slowUSB.usableBackup(at: now, settings: config, allowSlowHome: true),
            "Emergency exception does not admit a slow non-home backup")
 
-    config.wireless = WirelessSettings(enabled: true, deviceID: "device-a", deviceName: "Phone", retryMinutes: 7)
+    let instant = WirelessSettings(deviceID: "device-a", deviceName: "Phone")
+    config.backups = [.wifi(instant)]
+    config.retryMinutes = 7
     let session = WirelessSession(phoneSSID: "Phone", deviceID: "device-a", home: config.homeWiFiSSID, nextCheck: now)
     expect(!session.mayReturn(config, ssid: "Phone", now: now.addingTimeInterval(-1), mode: .auto) &&
            session.mayReturn(config, ssid: "Phone", now: now, mode: .auto), "Hotspot recovery waits for the scheduled check")
@@ -211,39 +225,39 @@ func testTransferPolicy() {
     expect(!session.mayReturn(config, ssid: "Phone", now: now, mode: .paused) &&
            !session.mayReturn(config, ssid: "Phone", now: now, mode: .locked), "Pause and Lock suppress wireless return")
     var changed = config
-    changed.wireless.deviceID = "device-b"
+    changed.backups = [.wifi(.init(deviceID: "device-b", deviceName: "Phone"))]
     expect(!session.matches(changed), "The same phone name cannot substitute for a different device identifier")
     changed = config
     changed.homeWiFiSSID = "Other"
     expect(!session.matches(changed), "Changing home invalidates a wireless session")
-    expect(!config.wireless.configured(home: "<redacted>") && !config.wireless.configured(home: "Phone") &&
-           !config.wireless.configured(home: ""), "Require an explicit distinct home SSID")
+    expect(!instant.configured(home: "<redacted>") && !instant.configured(home: "Phone") &&
+           !instant.configured(home: ""), "Require an explicit distinct home SSID")
     config.limits.up = 2.5
     func roundTrip(_ value: AppSettings) -> AppSettings? {
         try? JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(value))
     }
     expect(roundTrip(config) == config, "Thresholds, retry interval and selected phone survive reload")
     var saved = config
-    saved.wireless.deviceID = HotspotDevice.savedNetworkID
+    saved.backups = [.wifi(.init(deviceName: "Phone"))]
     let wifiSession = WirelessSession(phoneSSID: "Phone", deviceID: HotspotDevice.savedNetworkID,
                                       home: saved.homeWiFiSSID, nextCheck: now)
-    expect(wifiSession.matches(saved) && !saved.wireless.needsDiscovery && config.wireless.needsDiscovery,
+    expect(wifiSession.matches(saved) && !saved.browseHotspots && config.browseHotspots,
            "Only Instant Hotspot needs a discovered Apple device")
     expect(roundTrip(saved) == saved, "Saved network mode survives a settings reload")
-    saved.wireless.deviceName = "Other"
+    saved.backups = [.wifi(.init(deviceName: "Other"))]
     expect(!wifiSession.matches(saved), "Renaming a saved hotspot invalidates the old session")
-    saved.wireless.deviceName = saved.homeWiFiSSID
+    saved.backups = [.wifi(.init(deviceName: saved.homeWiFiSSID))]
     expect(!saved.wirelessReady, "Do not switch between identical Wi-Fi names")
     for ssid in ["", "  ", "<redacted>", "bad\nname", "a\0b", "-flag", String(repeating: "é", count: 17)] {
-        saved.wireless.deviceName = ssid
+        saved.backups = [.wifi(.init(deviceName: ssid))]
         expect(!saved.wirelessReady, "Reject invalid saved network names before scanning")
     }
-    saved.wireless.deviceName = String(repeating: "é", count: 16)
+    saved.backups = [.wifi(.init(deviceName: String(repeating: "é", count: 16)))]
     expect(saved.wirelessReady, "Allow up to 32 UTF-8 bytes")
     config.limits.recoveryUp = 1
-    config.wireless.retryMinutes = 0
+    config.retryMinutes = 0
     let sanitized = roundTrip(config)
-    expect(sanitized?.limits.recoveryUp == 2.5 && sanitized?.wireless.retryMinutes == 1,
+    expect(sanitized?.limits.recoveryUp == 2.5 && sanitized?.retryMinutes == 1,
            "Decoding enforces hysteresis and bounds the retry period")
 }
 
@@ -274,4 +288,79 @@ private func testMenuBarState() {
            "No current route never shows a previous SSID")
     expect(MenuBarState.shortName("A\nB") == "AB" && MenuBarState.shortName("WirelessNetworkName-Guest").hasSuffix("-Guest"),
            "Long network names preserve the distinguishing suffix and cannot introduce line breaks")
+}
+
+private func testBackupSettings() {
+    func legacy(_ mode: String, enabled: Bool = true, home: String = "Home") throws -> AppSettings {
+        let wifi: [String: Any] = [
+            "enabled": enabled, "deviceName": "Saved", "deviceID": HotspotDevice.savedNetworkID,
+            "keychainNetworks": ["Home", "Saved"].map { Data($0.utf8).base64EncodedString() }, "retryMinutes": 8
+        ]
+        let data = try JSONSerialization.data(withJSONObject: [
+            "homeWiFiSSID": home, "wireless": wifi, "backupDevice": "usb:android",
+            "backupMode": mode, "speedtestIntervalSec": 60, "language": "ru"
+        ] as [String: Any])
+        return try JSONDecoder().decode(AppSettings.self, from: data)
+    }
+    do {
+        let oldCombined = try legacy("automatic")
+        let oldSingle = try legacy("wifi")
+        let oldDevice = try legacy("device")
+        let oldDisabled = try legacy("automatic", enabled: false)
+        let oldUnknown = try legacy("unknown")
+        let oldChanged = try legacy("wifi", home: "Other")
+        let saved = WirelessSettings(deviceName: "Saved")
+        expect(oldCombined.backups.count == 2 && oldCombined.backups.first == .device("usb:any") &&
+               oldCombined.wifiBackups.first?.deviceName == "Saved" && oldCombined.retryMinutes == 8,
+               "Import both active backups and the previous home recheck interval")
+        expect(oldCombined.language == .ru && oldCombined.speedtestIntervalSec == 60 &&
+               oldCombined.allowsKeychain(for: saved) && !oldChanged.allowsKeychain(for: saved),
+               "Migration preserves other settings and existing consent for the exact pair only")
+        expect(oldSingle.backups.count == 1 && oldSingle.wirelessReady && !oldSingle.hasDeviceBackups,
+               "A former Wi-Fi-only setup cannot gain permission to switch to a phone via USB")
+        expect(oldDevice.backups == [.device("usb:android")] && !oldDevice.wirelessReady &&
+               oldDisabled.backups == [.device("usb:any")] && oldUnknown.backups.isEmpty,
+               "Do not grant extra targets for disabled, device-only or unknown previous choices")
+        let data = try JSONEncoder().encode(oldCombined)
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        expect(object?["backups"] != nil && object?["wireless"] == nil && object?["backupMode"] == nil &&
+               object?["backupDevice"] == nil, "Write only the new backup list")
+        let none = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"backups":[],"backupMode":"automatic"}"#.utf8))
+        expect(none.backups.isEmpty, "A deliberately empty list survives stale legacy preferences")
+        var many = oldCombined
+        let extra = WirelessSettings(deviceName: "Second")
+        many.backups.append(.wifi(extra))
+        many.backups.swapAt(0, 2)
+        let loaded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(many))
+        expect(loaded == many && loaded.wifiBackups.map(\.deviceName) == ["Second", "Saved"] &&
+               loaded.allowsKeychain(for: saved) && !loaded.allowsKeychain(for: extra),
+               "Multiple Wi-Fi targets keep order and separate permission when reordered and reloaded")
+        let session = WirelessSession(phoneSSID: "Saved", deviceID: HotspotDevice.savedNetworkID,
+                                      home: "Home", nextCheck: Date())
+        expect(session.configuration(in: many)?.deviceName == "Saved",
+               "Wireless return resolves the active backup even when it is not first")
+        many.setKeychain(true, for: extra)
+        expect(many.allowsKeychain(for: saved) && many.allowsKeychain(for: extra), "Grant each pair independently")
+        many.setKeychain(false, for: extra)
+        expect(many.allowsKeychain(for: saved) && !many.allowsKeychain(for: extra), "Revoke only the selected pair")
+        many.homeWiFiSSID = "home"
+        expect(many.wifiBackups.allSatisfy { $0.keychainNetworks == nil }, "A new primary clears every previous pair")
+        many.backups.remove(at: 1)
+        many.homeWiFiSSID = "Home"
+        expect(!session.matches(many), "Removing an active backup cancels its scheduled return")
+        expect(!many.canAdd(.wifi(extra)) && !many.canAdd(.wifi(.init(deviceName: "Home"))) &&
+               !many.canAdd(.device("usb:iphone")) && !many.canAdd(.device("ssid:Saved")),
+               "Block repeats, the primary SSID, overlapping phone choices and untyped Wi-Fi service keys")
+        let first = WirelessSettings(deviceName: "caf\u{e9}")
+        let second = WirelessSettings(deviceName: "cafe\u{301}")
+        many.backups = [.wifi(first)]
+        many.setKeychain(true, for: first)
+        expect(many.canAdd(.wifi(second)) && BackupTarget.wifi(first).id != BackupTarget.wifi(second).id &&
+               !many.allowsKeychain(for: second), "Canonically equivalent SSIDs never share identity or consent")
+        var edit = many.wifiBackups[0]
+        edit.deviceName = second.deviceName
+        expect(edit.keychainNetworks == nil, "A byte-only SSID change clears the keychain grant")
+    } catch {
+        expect(false, "Ordered backup migration and persistence failed: \(error)")
+    }
 }

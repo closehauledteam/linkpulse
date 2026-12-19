@@ -202,7 +202,6 @@ public struct SettingsView: View {
     private func homeNetwork(_ l: L10n) -> some View {
         let home = engine.settings.homeWiFiSSID
         let changed = !homeSSIDInput.utf8.elementsEqual(home.utf8)
-        let backup = engine.settings.backupMode == .device ? "" : engine.settings.wireless.deviceName
         return ConnectionSection {
             HStack {
                 ConnectionTitle(title: l.t("Primary Wi-Fi", "Основная сеть Wi-Fi"), icon: "wifi")
@@ -227,14 +226,14 @@ public struct SettingsView: View {
             }
             WiFiNameField(l: l, label: l.t("Primary Wi-Fi name", "Название основной сети"),
                           placeholder: l.t("Network name", "Название сети"),
-                          choices: knownNetworks.filter { $0 != backup }, saved: home,
+                          choices: knownNetworks.filter { !isBackup($0) }, saved: home,
                           name: $homeSSIDInput, canSave: changed && validHomeInput, save: saveHomeSSID)
                 .disabled(engine.isSwitching)
                 .onChange(of: home) { homeSSIDInput = $0 }
                 .onChange(of: homeSSIDInput) { _ in noCurrentNetwork = false }
 
             if !validHomeInput {
-                hint(homeSSIDInput == backup
+                hint(isBackup(homeSSIDInput)
                         ? l.t("Primary and backup Wi-Fi must differ.", "Основная и резервная сети должны отличаться.")
                         : l.t("Enter a Wi-Fi name of up to 32 bytes.", "Название сети не должно превышать 32 байта."),
                      warning: true)
@@ -254,10 +253,12 @@ public struct SettingsView: View {
         }
     }
 
+    private func isBackup(_ ssid: String) -> Bool {
+        engine.settings.wifiBackups.contains { $0.deviceName.utf8.elementsEqual(ssid.utf8) }
+    }
+
     private var validHomeInput: Bool {
-        let config = engine.settings.wireless
-        return homeSSIDInput.isEmpty || (HotspotDevice.validSavedName(homeSSIDInput) &&
-            (engine.settings.backupMode == .device || config.deviceName != homeSSIDInput))
+        homeSSIDInput.isEmpty || (HotspotDevice.validSavedName(homeSSIDInput) && !isBackup(homeSSIDInput))
     }
 
     private func saveHomeSSID() {
@@ -274,17 +275,17 @@ public struct SettingsView: View {
                 Text(l.t("Failover only", "Только при сбое")).tag(RoutingPolicy.failoverOnly)
             }
             .controlSize(.small)
-            if engine.settings.backupMode != .wifi && engine.isAuthorized {
+            if engine.isAuthorized {
                 Button(l.t("Revoke switching permission", "Отменить разрешение на переключение")) {
                     Task { await engine.removeSystemAuthorization() }
                 }
                 .disabled(engine.isSwitching)
                 .controlSize(.small)
             }
-            if engine.settings.backupMode != .device {
-                Stepper(l.t("Recheck primary Wi-Fi every \(engine.settings.wireless.retryMinutes) min",
-                            "Проверять основную сеть каждые \(engine.settings.wireless.retryMinutes) мин"),
-                        value: $engine.settings.wireless.retryMinutes, in: 1...60)
+            if !engine.settings.wifiBackups.isEmpty {
+                Stepper(l.t("Recheck primary Wi-Fi every \(engine.settings.retryMinutes) min",
+                            "Проверять основную сеть каждые \(engine.settings.retryMinutes) мин"),
+                        value: $engine.settings.retryMinutes, in: 1...60)
                 hint(l.t("Rechecks briefly disconnect backup Wi-Fi.",
                          "При проверке связь по запасной сети ненадолго прервётся."))
             }
@@ -495,15 +496,17 @@ public struct SettingsView: View {
                 DisclosureGroup {
                     VStack(alignment: .leading, spacing: 7) {
                         Toggle(l.t("Allow automatic selection", "Выбирать автоматически"), isOn: policy.allowAutomatic)
-                        Stepper(l.t("Failover priority", "Приоритет резерва") + " · \(policy.wrappedValue.priority)",
-                                value: policy.priority, in: 0...10)
+                        if engine.settings.routingPolicy != .preferHome {
+                            Stepper(l.t("Failover priority", "Приоритет резерва") + " · \(policy.wrappedValue.priority)",
+                                    value: policy.priority, in: 0...10)
+                        }
                         Toggle(l.t("Scheduled speed tests", "Проверять скорость по расписанию"), isOn: policy.automaticTests)
                         Picker(l.t("Daily test limit", "Трафик тестов за день"), selection: policy.dailyMiB) {
                             Text(l.t("Unlimited", "Без ограничений")).tag(0)
                             ForEach([5, 10, 20, 50, 100, 250], id: \.self) { Text("\($0) MiB").tag($0) }
                         }
-                        Text(l.t("Higher priority wins in an outage. Manual tests bypass the limit.",
-                                 "При сбое выбирается сеть с наибольшим приоритетом. Для ручных тестов лимит не действует."))
+                        Text(l.t("Manual tests bypass the daily limit.",
+                                 "Для ручных тестов суточный лимит не действует."))
                             .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                     }.padding(.vertical, 6)
                 } label: {

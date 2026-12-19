@@ -164,7 +164,8 @@ public struct NetworkChannel: Identifiable, Equatable {
     var connectionID = UUID()
     func matches(_ item: DiscoveredInterface) -> Bool {
         kind == item.kind && interfaceName == item.interfaceName && ipAddress == item.ipAddress &&
-            serviceName == item.serviceName && gateway == item.gateway && ssid == item.ssid
+            serviceName == item.serviceName && gateway == item.gateway &&
+            ssid.map { Data($0.utf8) } == item.ssid.map { Data($0.utf8) }
     }
 
     public var displayName: String {
@@ -290,10 +291,6 @@ public enum RoutingPolicy: String, Codable, CaseIterable {
     case preferHome, bestQuality, failoverOnly
 }
 
-enum BackupMode: String, Codable, CaseIterable {
-    case automatic, device, wifi
-}
-
 public struct LinkPolicy: Codable, Equatable {
     public var allowAutomatic = true
     public var automaticTests = true
@@ -303,15 +300,11 @@ public struct LinkPolicy: Codable, Equatable {
 
 public struct AppSettings: Codable, Equatable {
     var limits = SpeedLimits()
-    var wireless = WirelessSettings() {
-        didSet {
-            if oldValue.deviceID != wireless.deviceID || !oldValue.deviceName.utf8.elementsEqual(wireless.deviceName.utf8) {
-                wireless.keychainNetworks = nil
-            }
-        }
-    }
-    var backupMode: BackupMode = .automatic
-    var backupDevice = "usb:iphone"
+    var backups: [BackupTarget] = [.device("usb:any")]
+    var retryMinutes = 5
+    // Read the previous settings format only. New saves contain the ordered list.
+    private enum LegacyKeys: String, CodingKey { case backupMode, backupDevice, wireless, retryMinutes }
+
     public var saveHistory = true
     public var enableRouteDiagnostics = false
     public var menuMetric: MenuMetric = .automatic
@@ -320,7 +313,12 @@ public struct AppSettings: Codable, Equatable {
     public var language: AppLanguage
     public var homeWiFiSSID: String {
         didSet {
-            if !oldValue.utf8.elementsEqual(homeWiFiSSID.utf8) { wireless.keychainNetworks = nil }
+            guard !oldValue.utf8.elementsEqual(homeWiFiSSID.utf8) else { return }
+            for i in backups.indices {
+                guard var config = backups[i].wifiConfig, config.keychainNetworks != nil else { continue }
+                config.keychainNetworks = nil
+                backups[i] = .wifi(config)
+            }
         }
     }
     public var speedtestIntervalSec: Int
@@ -390,11 +388,6 @@ public struct AppSettings: Codable, Equatable {
         let d = AppSettings.default
         limits = try c.decodeIfPresent(SpeedLimits.self, forKey: .limits) ?? SpeedLimits()
         limits.normalize()
-        wireless = try c.decodeIfPresent(WirelessSettings.self, forKey: .wireless) ?? WirelessSettings()
-        backupMode = try c.decodeIfPresent(BackupMode.self, forKey: .backupMode) ?? .automatic
-        backupDevice = try c.decodeIfPresent(String.self, forKey: .backupDevice) ?? "usb:iphone"
-        if wireless.deviceID.isEmpty && wireless.deviceName.isEmpty { wireless.deviceID = HotspotDevice.savedNetworkID }
-        wireless.retryMinutes = min(60, max(1, wireless.retryMinutes))
         saveHistory = try c.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? true
         enableRouteDiagnostics = try c.decodeIfPresent(Bool.self, forKey: .enableRouteDiagnostics) ?? false
         menuMetric = try c.decodeIfPresent(MenuMetric.self, forKey: .menuMetric) ?? .automatic
@@ -414,6 +407,41 @@ public struct AppSettings: Codable, Equatable {
         self.antiFlapCooldownSec = try c.decodeIfPresent(TimeInterval.self, forKey: .antiFlapCooldownSec) ?? d.antiFlapCooldownSec
         self.customNamesByKey = try c.decodeIfPresent([String: String].self, forKey: .customNamesByKey) ?? d.customNamesByKey
         self.manualHomeInterfaces = try c.decodeIfPresent([String].self, forKey: .manualHomeInterfaces) ?? d.manualHomeInterfaces
+        let targets: [BackupTarget]
+        if c.contains(.backups) {
+            // An empty list means no automatic backups, even if stale legacy keys are present.
+            targets = try c.decodeIfPresent([BackupTarget].self, forKey: .backups) ?? []
+            retryMinutes = try c.decodeIfPresent(Int.self, forKey: .retryMinutes) ?? d.retryMinutes
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+            let previous = try legacy.decodeIfPresent(WirelessSettings.self, forKey: .wireless)
+            if previous != nil {
+                let wireless = try legacy.nestedContainer(keyedBy: LegacyKeys.self, forKey: .wireless)
+                retryMinutes = try wireless.decodeIfPresent(Int.self, forKey: .retryMinutes) ?? d.retryMinutes
+            }
+            let saved = previous.flatMap { $0.enabled ? BackupTarget.wifi($0) : nil }
+            switch try legacy.decodeIfPresent(String.self, forKey: .backupMode) ?? "automatic" {
+            case "wifi": targets = [saved].compactMap { $0 }
+            case "device":
+                let key = try legacy.decodeIfPresent(String.self, forKey: .backupDevice) ?? "usb:iphone"
+                targets = [.device(key)]
+            case "automatic": targets = [.device("usb:any"), saved].compactMap { $0 }
+            default: targets = []
+            }
+        }
+        retryMinutes = min(60, max(1, retryMinutes))
+        backups = []
+        for target in targets where canAdd(target) {
+            if var config = target.wifiConfig {
+                if !config.usesSavedWiFi || config.keychainNetworks != [Data(homeWiFiSSID.utf8), Data(config.deviceName.utf8)] {
+                    config.keychainNetworks = nil
+                }
+                backups.append(.wifi(config))
+            } else {
+                backups.append(target)
+            }
+        }
+
         pingIntervalSec = min(60, max(2, pingIntervalSec))
         speedtestSizeKB = min(4096, max(64, speedtestSizeKB))
         speedtestIntervalSec = min(86400, max(0, speedtestIntervalSec))
@@ -466,9 +494,22 @@ public final class SettingsStore {
         set { defaults.set(newValue, forKey: "linkpulse.monitoringOnly") }
     }
 
-    var keychainDenied: Bool {
-        get { defaults.bool(forKey: "linkpulse.keychainDenied") }
-        set { defaults.set(newValue, forKey: "linkpulse.keychainDenied") }
+    var deniedWiFiTargets: Set<String> {
+        get { Set(defaults.stringArray(forKey: "linkpulse.deniedWiFiTargets") ?? []) }
+        set {
+            defaults.set(newValue.sorted(), forKey: "linkpulse.deniedWiFiTargets")
+            defaults.removeObject(forKey: "linkpulse.keychainDenied")
+        }
+    }
+
+    func previousDenials(in settings: AppSettings) -> Set<String> {
+        if defaults.bool(forKey: "linkpulse.keychainDenied") {
+            deniedWiFiTargets = Set(settings.backups.filter {
+                guard let config = $0.wifiConfig else { return false }
+                return settings.allowsKeychain(for: config)
+            }.map(\.id))
+        }
+        return deniedWiFiTargets
     }
 
     public func loadSettings() -> AppSettings {

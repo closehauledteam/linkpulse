@@ -38,13 +38,18 @@ private struct LimitDraft: Equatable {
 }
 
 struct FailoverSettingsView: View {
+    private enum Editor { case network, phone }
+
     @ObservedObject var engine: FailoverEngine
     @ObservedObject var hotspot: InstantHotspot
     let knownNetworks: [String]
     let homeEdited: Bool
     @State private var draft: LimitDraft
-    @State private var backupSSID: String
-    @State private var confirmTrial = false
+    @State private var editor: Editor?
+    @State private var backupSSID = ""
+    @State private var expandedID: String?
+    @State private var trialID: String?
+    @FocusState private var enteringSSID: Bool
     private var l: L10n { engine.l10n }
 
     init(engine: FailoverEngine, hotspot: InstantHotspot, knownNetworks: [String] = [], homeEdited: Bool = false) {
@@ -53,37 +58,52 @@ struct FailoverSettingsView: View {
         self.engine = engine
         self.hotspot = hotspot
         self._draft = State(initialValue: LimitDraft(engine.settings.limits))
-        let config = engine.settings.wireless
-        self._backupSSID = State(initialValue: config.deviceID == HotspotDevice.savedNetworkID ? config.deviceName : "")
     }
 
     private var busy: Bool { engine.isSwitching || hotspot.isJoining }
-
-    private var backupEdited: Bool {
-        engine.settings.backupMode != .device && engine.settings.wireless.usesSavedWiFi &&
-            !backupSSID.utf8.elementsEqual(engine.settings.wireless.deviceName.utf8)
+    private var backups: [BackupTarget] { engine.settings.backups }
+    private var confirming: Bool {
+        guard let id = trialID, let config = backups.first(where: { $0.id == id })?.wifiConfig else { return false }
+        return !homeEdited && engine.canTryWiFi(config)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ConnectionSection {
-                backupChoice(l)
-                if engine.settings.backupMode != .device { wireless }
-                if !homeEdited && !backupEdited {
+                backupHeader
+                if homeEdited {
+                    note(l.t("Save or undo the primary Wi-Fi edit first.",
+                             "Сначала сохрани или отмени изменение основной сети."))
+                } else if engine.settings.routingPolicy != .preferHome {
+                    note(l.t("Use Prefer primary Wi-Fi in Advanced settings to follow this list.",
+                             "Чтобы использовать этот список, выбери «Основная сеть Wi-Fi» в разделе «Дополнительно»."), warning: true)
+                } else if backups.isEmpty && editor == nil {
+                    note(l.t("Click + to add a Wi-Fi network or device.",
+                             "Нажми «+», чтобы добавить сеть Wi-Fi или устройство."))
+                } else if backups.count > 1 {
+                    note(l.t("LinkPulse tries the backups in order, starting at the top.",
+                             "LinkPulse выбирает первый доступный резерв в списке."))
+                }
+                ForEach(Array(backups.enumerated()), id: \.element.id) { index, target in
+                    backupRow(target, index: index)
+                    if expandedID == target.id, let config = target.wifiConfig, config.usesSavedWiFi {
+                        networkDetails(config, id: target.id)
+                    }
+                }
+                if let editor {
                     Divider()
-                    backupStatus
-                    if confirmTrial && engine.canTryWiFi {
-                        note(l.t("This briefly disconnects Wi-Fi and may use mobile data.",
-                                 "Связь ненадолго прервётся. Возможен расход мобильного трафика."), warning: true)
-                        HStack {
-                            Spacer()
-                            Button(l.t("Cancel", "Отмена")) { confirmTrial = false }
-                            Button(l.t("Switch and return", "Перейти и вернуться")) {
-                                confirmTrial = false
-                                engine.tryWiFiAndReturn()
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
+                    switch editor {
+                    case .network: networkEditor
+                    case .phone: phoneEditor
+                    }
+                }
+                if engine.settings.hasDeviceBackups && !engine.isAuthorized {
+                    permission
+                }
+                if !homeEdited && !backups.isEmpty {
+                    if engine.backupUnavailable || engine.canReturnHome {
+                        Divider()
+                        backupStatus
                     }
                     if let message = engine.trialMessage,
                        engine.backupDetail.map({ !message.hasSuffix($0) }) ?? true {
@@ -94,13 +114,10 @@ struct FailoverSettingsView: View {
             ConnectionSection { limits }
         }
         .onChange(of: engine.settings.limits) { updated in draft = LimitDraft(updated) }
-        .onChange(of: engine.settings.wireless.deviceName) { name in
-            backupSSID = engine.settings.wireless.usesSavedWiFi ? name : ""
-        }
-        .onChange(of: engine.canTryWiFi) { ready in if !ready { confirmTrial = false } }
-        .onChange(of: backupSSID) { _ in confirmTrial = false }
-        .onChange(of: homeEdited) { _ in confirmTrial = false }
-        .onChange(of: engine.settings.backupMode) { _ in confirmTrial = false }
+        .onChange(of: confirming) { ready in if !ready { trialID = nil } }
+        .onChange(of: engine.settings.backups) { _ in trialID = nil }
+        .onChange(of: engine.settings.homeWiFiSSID) { _ in trialID = nil }
+        .onDisappear { closeEditor() }
     }
 
     private func note(_ text: String, warning: Bool = false) -> some View {
@@ -111,13 +128,283 @@ struct FailoverSettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var backupHeader: some View {
+        HStack(spacing: 10) {
+            ConnectionTitle(title: l.t("Backups", "Резервы"), icon: "arrow.triangle.swap")
+            Spacer()
+            Button { engine.checkBackups() } label: {
+                Label(l.t("Check", "Проверить"), systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.borderless)
+            .disabled(busy || homeEdited || backups.isEmpty || editor != nil)
+            Menu {
+                Button { openEditor(.network) } label: {
+                    Label(l.t("Wi-Fi network…", "Сеть Wi-Fi…"), systemImage: "wifi")
+                }
+                Button { openEditor(.phone) } label: {
+                    Label("Instant Hotspot…", systemImage: "iphone")
+                }
+                Divider()
+                ForEach(["usb:any", "usb:iphone", "usb:android"], id: \.self) { key in
+                    let target = BackupTarget.device(key)
+                    Button { append(target) } label: {
+                        Label(target.label(l), systemImage: "cable.connector")
+                    }
+                    .disabled(!canAdd(target))
+                }
+                if !services.isEmpty {
+                    Divider()
+                    ForEach(services, id: \.policyKey) { channel in
+                        let target = BackupTarget.device(channel.policyKey)
+                        Button { append(target) } label: {
+                            Label(channel.displayName + " · " + channel.interfaceName, systemImage: channel.kind.systemImage)
+                        }
+                        .disabled(!canAdd(target))
+                    }
+                }
+            } label: {
+                Image(systemName: "plus.circle.fill").font(.system(size: 17))
+                    .foregroundColor(.accentColor).frame(width: 22, height: 22)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(l.t("Add backup", "Добавить резерв"))
+            .accessibilityLabel(l.t("Add backup", "Добавить резерв"))
+            .disabled(busy || homeEdited || editor != nil)
+        }
+    }
+
+    private var services: [NetworkChannel] {
+        var seen = Set<String>()
+        return engine.channels.filter { ch in
+            !ch.isHomeWiFi && ch.kind != .wifi && ch.isSwitchable && seen.insert(ch.policyKey).inserted
+        }
+    }
+
+    private func canAdd(_ target: BackupTarget) -> Bool {
+        guard engine.settings.canAdd(target) else { return false }
+        // A named service and a device family can refer to the same USB phone.
+        return !services.contains { channel in
+            target.matches(channel) && backups.contains(where: { $0.matches(channel) })
+        }
+    }
+
+    private func append(_ target: BackupTarget) {
+        guard !busy, !homeEdited, canAdd(target) else { return }
+        engine.settings.backups.append(target)
+        closeEditor()
+    }
+
+    private func move(_ target: BackupTarget, by delta: Int) {
+        guard !busy, !homeEdited, let i = backups.firstIndex(where: { $0.id == target.id }),
+              backups.indices.contains(i + delta) else { return }
+        // A single write prevents the monitor from seeing an intermediate list.
+        engine.settings.backups.swapAt(i, i + delta)
+    }
+
+    private func remove(_ target: BackupTarget) {
+        guard !busy, !homeEdited else { return }
+        if expandedID == target.id { expandedID = nil }
+        engine.settings.backups.removeAll { $0.id == target.id }
+    }
+
+    private func iconButton(_ symbol: String, _ description: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 22, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundColor(.secondary)
+        .help(description)
+        .accessibilityLabel(description)
+    }
+
+    private func backupRow(_ target: BackupTarget, index: Int) -> some View {
+        let row = engine.backupRow(target)
+        let name = target.label(l)
+        let wifi = target.wifiConfig
+        let symbol = wifi.map { $0.usesSavedWiFi ? "wifi" : "iphone" } ??
+            services.first(where: target.matches)?.kind.systemImage ?? "cable.connector"
+        let available = row.state == .active || row.state == .ready
+        return HStack(spacing: 5) {
+            Text("\(index + 1)").font(.system(size: 11, weight: .medium))
+                .monospacedDigit().foregroundColor(.secondary).frame(width: 14)
+            Image(systemName: symbol).font(.system(size: 13)).foregroundColor(.accentColor)
+                .frame(width: 20).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1).truncationMode(.middle).help(name)
+                Text(row.status)
+                    .font(.system(size: 11))
+                    .foregroundColor(available ? .green : .secondary)
+                    .lineLimit(1).truncationMode(.tail).help(row.status)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            if wifi?.usesSavedWiFi == true {
+                iconButton(expandedID == target.id ? "chevron.down.circle.fill" : "info.circle",
+                           l.t("Wi-Fi options · ", "Параметры Wi-Fi · ") + name) {
+                    trialID = nil
+                    expandedID = expandedID == target.id ? nil : target.id
+                }
+            }
+            if backups.count > 1 {
+                iconButton("chevron.up", l.t("Move up · ", "Поднять · ") + name) { move(target, by: -1) }
+                    .disabled(index == 0)
+                iconButton("chevron.down", l.t("Move down · ", "Опустить · ") + name) { move(target, by: 1) }
+                    .disabled(index == backups.count - 1)
+            }
+            iconButton("minus.circle", l.t("Remove backup · ", "Убрать из резервов · ") + name) { remove(target) }
+        }
+        .disabled(busy || homeEdited || editor != nil)
+    }
+
+    private func openEditor(_ kind: Editor) {
+        guard !busy, !homeEdited else { return }
+        expandedID = nil
+        trialID = nil
+        editor = kind
+        if kind == .phone { hotspot.start() }
+    }
+
+    private func closeEditor() {
+        if editor == .phone && !engine.settings.browseHotspots && !hotspot.isJoining { hotspot.stop() }
+        editor = nil
+        backupSSID = ""
+    }
+
+    private func network(_ name: String) -> BackupTarget {
+        .wifi(WirelessSettings(enabled: true, deviceName: name))
+    }
+
+    private var networkEditor: some View {
+        let options = knownNetworks.filter { canAdd(network($0)) }
+        let allowed = canAdd(network(backupSSID))
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                TextField(l.t("Saved Wi-Fi name", "Название сохранённой сети"), text: $backupSSID)
+                    .focused($enteringSSID)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.regular)
+                    .accessibilityLabel(l.t("Backup Wi-Fi name", "Название резервной сети"))
+                    .onSubmit { append(network(backupSSID)) }
+                    .onAppear { enteringSSID = true }
+                if !options.isEmpty {
+                    Menu(l.t("Known networks", "Из списка")) {
+                        ForEach(options, id: \.self) { ssid in
+                            Button { backupSSID = ssid } label: { Text(verbatim: ssid) }
+                        }
+                    }
+                    .fixedSize()
+                }
+            }
+            if !backupSSID.isEmpty && !allowed {
+                if !HotspotDevice.validSavedName(backupSSID) {
+                    note(l.t("Enter a valid Wi-Fi name of up to 32 bytes.",
+                             "Проверь название сети. Максимум 32 байта."), warning: true)
+                } else {
+                    note(l.t("This network is already the primary or a backup.",
+                             "Эта сеть уже указана как основная или резервная."), warning: true)
+                }
+            }
+            HStack {
+                Spacer()
+                Button(l.t("Cancel", "Отмена"), action: closeEditor)
+                Button(l.t("Add", "Добавить")) { append(network(backupSSID)) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!allowed || homeEdited || busy)
+            }
+        }
+    }
+
+    private var phoneEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Instant Hotspot").fontWeight(.medium)
+                Spacer()
+                Button(l.t("Cancel", "Отмена"), action: closeEditor)
+            }
+            if !hotspot.isAvailable {
+                note(HotspotFailure.unavailable.message(l), warning: true)
+            } else if hotspot.devices.isEmpty {
+                note(l.t("Looking for nearby iPhones. Turn on Wi-Fi and Bluetooth on both devices.",
+                         "Ищу iPhone поблизости. Включи Wi-Fi и Bluetooth на обоих устройствах."))
+            }
+            ForEach(hotspot.devices) { device in
+                let phone = BackupTarget.wifi(WirelessSettings(enabled: true, deviceID: device.id, deviceName: device.name))
+                HStack {
+                    Label(device.name, systemImage: "iphone")
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button(l.t("Add", "Добавить")) { append(phone) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canAdd(phone) || homeEdited || busy)
+                }
+            }
+        }
+    }
+
+    private func networkDetails(_ config: WirelessSettings, id: String) -> some View {
+        let pair = engine.settings.homeWiFiSSID + " ↔ " + config.deviceName
+        let keychain = Binding<Bool>(
+            get: { engine.settings.allowsKeychain(for: config) },
+            set: { engine.settings.setKeychain($0, for: config) }
+        )
+        return VStack(alignment: .leading, spacing: 7) {
+            if engine.settings.routingPolicy == .preferHome, config.configured(home: engine.settings.homeWiFiSSID) {
+                Toggle(l.t("Use Keychain for ", "Пароли из Связки ключей для ") + pair, isOn: keychain)
+                    .toggleStyle(.checkbox)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .help(l.t("Only this pair of Wi-Fi networks can use the saved passwords. macOS may ask for permission.",
+                              "Только для этих двух сетей. macOS может запросить подтверждение."))
+            }
+            if trialID == id && confirming {
+                note(l.t("This briefly disconnects Wi-Fi and may use mobile data.",
+                         "Связь ненадолго прервётся. Возможен расход мобильного трафика."), warning: true)
+                HStack {
+                    Spacer()
+                    Button(l.t("Cancel", "Отмена")) { trialID = nil }
+                    Button(l.t("Switch and return", "Перейти и вернуться")) {
+                        guard confirming && trialID == id else { return }
+                        trialID = nil
+                        engine.tryWiFiAndReturn(config)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else if engine.canTryWiFi(config) {
+                Button(l.t("Test switch…", "Пробный переход…")) { trialID = id }
+                    .accessibilityLabel(l.t("Test Wi-Fi switch · ", "Пробный переход · ") + config.deviceName)
+            } else if !engine.canReturnHome {
+                note(l.t("A test requires an active primary Wi-Fi network and a visible backup.",
+                         "Для пробного перехода подключись к основной сети и проверь доступность резерва."))
+            }
+        }
+        .font(.system(size: 11.5))
+        .padding(9)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
+        .disabled(busy || homeEdited)
+    }
+
+    private var permission: some View {
+        HStack(spacing: 8) {
+            note(l.t("Switching devices requires permission for your account to change network order and the default route without a password until revoked.",
+                     "Для смены устройства нужно разрешить твоей учётной записи менять порядок сетей и основной маршрут без пароля. Разрешение действует до отмены."))
+            Button(l.t("Allow…", "Разрешить…")) {
+                Task { await engine.authorizeSystemSwitching() }
+            }
+            .disabled(busy)
+            .fixedSize()
+        }
+    }
+
     private var backupStatus: some View {
         let missing = engine.backupUnavailable
-        let checking = busy || (engine.wifiCheck == .pending && engine.settings.wirelessReady &&
-                                !missing && !engine.canReturnHome && !engine.isAuthorized)
         return HStack(alignment: .center, spacing: 7) {
-            Image(systemName: missing ? "exclamationmark.triangle.fill" :
-                    checking ? "clock" : "info.circle")
+            Image(systemName: missing ? "exclamationmark.triangle.fill" : "info.circle")
                 .foregroundColor(missing ? .orange : .secondary)
                 .accessibilityLabel(engine.backupStatusText)
             Text(engine.backupDetail ?? engine.backupStatusText)
@@ -125,11 +412,7 @@ struct FailoverSettingsView: View {
                 .foregroundColor(missing ? .primary : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if engine.canTryWiFi && !confirmTrial {
-                Button(l.t("Test switch…", "Пробный переход…")) { confirmTrial = true }
-                    .accessibilityLabel(l.t("Test Wi-Fi switch…", "Пробное переключение Wi-Fi…"))
-                    .fixedSize()
-            } else if engine.canReturnHome && engine.mode != .locked {
+            if engine.canReturnHome && engine.mode != .locked {
                 Button(l.t("Return home", "К основной сети")) { engine.returnHomeNow() }
                     .fixedSize()
                     .disabled(busy)
@@ -176,7 +459,7 @@ struct FailoverSettingsView: View {
                     }
                 }
                 note(l.t("Switch after two low results in a row. Set a limit to 0 to skip that direction.",
-                         "Два замера ниже порога подряд включат резерв. Ноль отключает проверку направления."))
+                         "Переход после двух замеров подряд ниже порога. Ноль отключает проверку направления."))
                 if !rule.active {
                     note(l.t("Set at least one lower limit above zero.", "Задай хотя бы один порог выше нуля."), warning: true)
                 } else if engine.settings.routingPolicy != .preferHome {
@@ -237,208 +520,4 @@ struct FailoverSettingsView: View {
         engine.settings.limits = rule
         draft = LimitDraft(rule)
     }
-
-    private var useSavedNetwork: Binding<Bool> {
-        Binding(get: { engine.settings.wireless.deviceID == HotspotDevice.savedNetworkID }, set: { saved in
-            var config = engine.settings.wireless
-            guard saved != (config.deviceID == HotspotDevice.savedNetworkID) else { return }
-            backupSSID = ""
-            config.enabled = true
-            config.deviceName = ""
-            config.deviceID = saved ? HotspotDevice.savedNetworkID : ""
-            engine.settings.wireless = config
-        })
-    }
-
-    private var canSaveBackup: Bool {
-        let config = engine.settings.wireless
-        let clearingOptionalWiFi = engine.settings.backupMode == .automatic && backupSSID.isEmpty
-        return engine.settings.backupMode != .device && config.usesSavedWiFi &&
-            (clearingOptionalWiFi || (HotspotDevice.validSavedName(backupSSID) && backupSSID != engine.settings.homeWiFiSSID)) &&
-            (!config.enabled || !backupSSID.utf8.elementsEqual(config.deviceName.utf8)) &&
-            !engine.isSwitching && !hotspot.isJoining
-    }
-
-    private func saveBackup() {
-        guard canSaveBackup else { return }
-        // Keep spaces and case exactly as entered. macOS stores the credentials.
-        var config = engine.settings.wireless
-        config.deviceName = backupSSID
-        config.enabled = true
-        engine.settings.wireless = config
-    }
-
-    private var savedNetwork: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            WiFiNameField(l: l, label: l.t("Backup Wi-Fi name", "Название запасной сети"),
-                          placeholder: engine.settings.backupMode == .automatic
-                            ? l.t("Backup Wi-Fi (optional)", "Резервная сеть Wi-Fi (необязательно)")
-                            : l.t("Saved Wi-Fi name", "Название сохранённой сети"),
-                          choices: knownNetworks.filter { $0 != engine.settings.homeWiFiSSID },
-                          saved: engine.settings.wireless.deviceName, name: $backupSSID,
-                          canSave: canSaveBackup, save: saveBackup)
-                .disabled(busy)
-            if !backupSSID.isEmpty && backupSSID == engine.settings.homeWiFiSSID {
-                note(l.t("The backup and home Wi-Fi names must differ.",
-                         "Основная и запасная сети должны отличаться."), warning: true)
-            } else if !backupSSID.isEmpty && !HotspotDevice.validSavedName(backupSSID) {
-                note(l.t("Enter a valid Wi-Fi name of up to 32 bytes.",
-                         "Проверь название сети. Максимум 32 байта."), warning: true)
-            } else if !backupEdited && !homeEdited && engine.settings.wirelessReady {
-                let pair = engine.settings.homeWiFiSSID + " ↔ " + backupSSID
-                Toggle(l.t("Use Keychain for ", "Пароли из Связки ключей для ") + pair,
-                       isOn: $engine.settings.useWiFiKeychain)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11.5))
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                    .disabled(engine.isSwitching || hotspot.isJoining)
-                    .help(l.t("Use the saved Wi-Fi passwords only to join these two networks. macOS may ask for approval.",
-                              "Только для подключения к этим двум сетям. macOS может запросить доступ. При смене сети разрешение сбрасывается."))
-            }
-        }
-    }
-
-    private var selectedPhone: Binding<String> {
-        Binding(get: { engine.settings.wireless.deviceID }, set: { id in
-            var config = engine.settings.wireless
-            guard config.deviceID != HotspotDevice.savedNetworkID, id != config.deviceID else { return }
-            if id.isEmpty {
-                config.deviceName = ""
-            } else if let device = hotspot.devices.first(where: { $0.id == id }) {
-                config.deviceName = device.name
-            } else { return }
-            config.enabled = true
-            config.deviceID = id
-            engine.settings.wireless = config
-        })
-    }
-
-    private var devices: some View {
-        let config = engine.settings.wireless
-        return HStack(spacing: 6) {
-            Picker(l.t("iPhone", "iPhone"), selection: selectedPhone) {
-                Text(l.t("Choose a device", "Выбери iPhone")).tag("")
-                if !config.deviceID.isEmpty && !hotspot.devices.contains(where: { $0.id == config.deviceID }) {
-                    Text(config.deviceName + l.t(" · Nearby search…", " · Поиск…")).tag(config.deviceID)
-                }
-                ForEach(hotspot.devices) { device in
-                    Text(device.name).tag(device.id)
-                }
-            }
-            .labelsHidden()
-            .lineLimit(1)
-            .frame(maxWidth: .infinity)
-            Button {
-                hotspot.stop()
-                hotspot.start()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .help(l.t("Search again", "Повторить поиск"))
-            .accessibilityLabel(l.t("Refresh nearby devices", "Обновить список устройств"))
-            .disabled(engine.isSwitching || hotspot.isJoining)
-        }
-    }
-
-    private var wireless: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(l.t("Backup Wi-Fi", "Резервный Wi-Fi"))
-                Spacer(minLength: 0)
-                Picker(l.t("Backup method", "Способ подключения"), selection: useSavedNetwork) {
-                    Text(l.t("By name", "По имени")).tag(true)
-                    Text("Instant Hotspot").tag(false)
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .fixedSize()
-                .disabled(engine.isSwitching || hotspot.isJoining)
-            }
-            if engine.settings.wireless.usesSavedWiFi {
-                savedNetwork
-            } else {
-                devices.disabled(engine.isSwitching || hotspot.isJoining)
-            }
-        }
-    }
-    private var selectedBackupMode: Binding<BackupMode> {
-        Binding(get: { engine.settings.backupMode }, set: { mode in
-            var next = engine.settings
-            next.backupMode = mode
-            next.wireless.enabled = mode != .device
-            engine.settings = next
-        })
-    }
-
-    private func backupChoice(_ l: L10n) -> some View {
-        let mode = engine.settings.backupMode
-        let title = l.t("Backup connection", "Резервный канал")
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                ConnectionTitle(title: title, icon: "arrow.triangle.swap")
-                Spacer()
-                Button {
-                    engine.checkBackups()
-                } label: {
-                    Label(l.t("Check", "Проверить"), systemImage: "arrow.clockwise")
-                }
-                .disabled(busy || homeEdited || backupEdited)
-                .buttonStyle(.borderless)
-            }
-            Picker(title, selection: selectedBackupMode) {
-                Text(engine.settings.backupDevice.hasPrefix("usb:") ? "USB" : l.t("Device", "Устройство")).tag(BackupMode.device)
-                Text("Wi-Fi").tag(BackupMode.wifi)
-                Text("USB → Wi-Fi").tag(BackupMode.automatic)
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .controlSize(.regular)
-            .disabled(busy)
-            .help(l.t("USB → Wi-Fi tries a connected phone first, then the backup Wi-Fi.",
-                      "USB → Wi-Fi сначала проверяет телефон по кабелю, затем резервную сеть."))
-
-            if mode == .device { devicePicker(l) }
-            if mode != .wifi && !engine.isAuthorized {
-                HStack(spacing: 8) {
-                    note(l.t("Until revoked, your account can change network order and the default route without a password.",
-                             "До отмены разрешения твоя учётная запись сможет без пароля менять порядок сетей и основной маршрут."))
-                    Button(mode == .automatic
-                           ? l.t("Allow USB…", "Разрешить USB…")
-                           : l.t("Allow switching…", "Разрешить…")) {
-                        Task { await engine.authorizeSystemSwitching() }
-                    }
-                    .disabled(engine.isSwitching)
-                    .fixedSize()
-                }
-            }
-        }
-    }
-
-    private func devicePicker(_ l: L10n) -> some View {
-        let selected = engine.settings.backupDevice
-        var seen: Set<String> = ["usb:iphone", "usb:android"]
-        let choices = engine.channels.filter { ch in
-            !ch.isHomeWiFi && ch.kind != .wifi &&
-                seen.insert(ch.policyKey).inserted
-        }
-        let missing = !seen.contains(selected)
-        let display = selected.split(separator: ":", maxSplits: 1).last.map(String.init) ?? selected
-        return Picker(l.t("Backup device", "Резервное устройство"),
-                      selection: $engine.settings.backupDevice) {
-            Text("iPhone USB").tag("usb:iphone")
-            Text("Android USB").tag("usb:android")
-            if missing {
-                Text(display + l.t(" · Disconnected", " · Отключено")).tag(selected)
-            }
-            ForEach(choices, id: \.policyKey) { channel in
-                Text(channel.displayName + " · " + channel.interfaceName).tag(channel.policyKey)
-            }
-        }
-        .labelsHidden()
-        .lineLimit(1)
-        .frame(maxWidth: .infinity)
-        .disabled(engine.isSwitching)
-    }
-
 }

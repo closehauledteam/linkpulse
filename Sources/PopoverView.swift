@@ -226,7 +226,12 @@ public struct PopoverView: View {
         guard engine.mode == .auto else { return l.t("Monitoring only", "Только наблюдение") }
         if engine.canReturnHome {
             return l.t("Recheck ", "Проверка ") + engine.settings.homeWiFiSSID +
-                l.t(" every ", " каждые ") + "\(engine.settings.wireless.retryMinutes)" + l.t(" min", " мин")
+                l.t(" every ", " каждые ") + "\(engine.settings.retryMinutes)" + l.t(" min", " мин")
+        }
+        if let active = engine.activeChannel, engine.settings.matchesBackupDevice(active),
+           engine.settings.routingPolicy == .preferHome, !engine.settings.homeWiFiSSID.isEmpty {
+            return l.t("Return when ", "Возврат после восстановления ") + engine.settings.homeWiFiSSID +
+                l.t(" recovers", "")
         }
         if let active = engine.activeChannel, active.kind == .wifi, !active.isHomeWiFi,
            !engine.settings.homeWiFiSSID.isEmpty && engine.settings.routingPolicy == .preferHome {
@@ -286,54 +291,31 @@ public struct PopoverView: View {
         .accessibilityElement(children: .combine)
     }
 
-    @ViewBuilder private func backupWiFiLine(_ l: L10n) -> some View {
-        let config = engine.settings.wireless
-        let connected = engine.activeChannel?.kind == .wifi &&
-            (engine.activeChannel?.ssid == config.deviceName || engine.canReturnHome)
-        let state: (String, Color) = {
-            if engine.isSwitching { return (l.t("Switching…", "Переключение…"), .blue) }
-            if connected {
-                return engine.activeChannel?.httpOK == true ?
-                    (l.t("In use", "Используется"), .green) : (l.t("Offline", "Нет интернета"), .red)
-            }
-            if !engine.settings.wirelessReady { return (l.t("Not set", "Не выбрана"), .secondary) }
-            if engine.backupUnavailable { return (l.t("Unavailable", "Недоступна"), .orange) }
-            if !config.usesSavedWiFi {
-                let found = engine.hotspot.devices.contains { $0.id == config.deviceID }
-                return found ? (l.t("Nearby", "Рядом"), .blue) : (l.t("Not found", "Не найден"), .secondary)
-            }
-            switch engine.wifiCheck {
-            case .pending: return (l.t("Checking…", "Поиск…"), .secondary)
-            case .visible: return (l.t("In range", "В зоне доступа"), .blue)
-            case .failed: return (l.t("Unavailable", "Недоступна"), .secondary)
+    private func backupEntry(_ target: BackupTarget, _ l: L10n) -> some View {
+        let row = engine.backupRow(target)
+        let icon: String = {
+            switch target {
+            case .wifi(let config): return config.usesSavedWiFi ? "wifi" : "iphone"
+            case .device(let key): return key.hasPrefix("usb:") ? "cable.connector" : "network"
             }
         }()
-        backupLine(config.usesSavedWiFi ? "wifi" : "iphone",
-                   config.deviceName.isEmpty ? "Wi-Fi" : config.deviceName, state.0, state.1)
-            .help(l.t("Internet access is checked when joining", "Доступ в интернет проверяется при подключении"))
-    }
-
-    @ViewBuilder private func backupDeviceLine(_ l: L10n) -> some View {
-        let ready = engine.readyBackupDevice
-        let available = ready ?? engine.channels.first(where: engine.settings.matchesBackupDevice)
-        let automatic = engine.settings.backupMode == .automatic
-        let label = available?.connectionName ?? (automatic ? l.t("Phone via USB", "Телефон по USB") : engine.backupLabel)
-        let state: (String, Color) = {
-            if let ready { return (ready.isActive ? l.t("In use", "Используется") : l.t("Ready", "Готов"), .green) }
-            if available == nil { return (l.t("Disconnected", automatic ? "Не подключён" : "Не подключено"), .secondary) }
-            if !engine.isAuthorized { return (l.t("Needs access", "Нужен доступ"), .orange) }
-            if available?.httpOK == false { return (l.t("Offline", "Нет интернета"), .orange) }
-            return (l.t("Not ready", "Не готово"), .secondary)
+        let color: Color = {
+            switch row.state {
+            case .ready, .active: return .green
+            case .visible: return .blue
+            case .checking: return .secondary
+            case .missing: return engine.backupUnavailable ? .orange : .secondary
+            }
         }()
-        backupLine(available?.kind.systemImage ?? "cable.connector", label, state.0, state.1)
+        return backupLine(icon, row.label, row.status, color)
+            .help(row.state == .visible ? l.t("Internet is checked on connection", "Интернет проверяется при подключении") : row.status)
     }
 
     private func selectedBackupStatus(_ l: L10n) -> some View {
         let unavailable = engine.backupUnavailable
-        let multiple = engine.settings.backupMode == .automatic && engine.settings.wirelessReady
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(multiple ? l.t("USB first, then Wi-Fi", "Сначала USB, затем Wi-Fi") : l.t("Backup", "Резерв"))
+                Text(l.t("Backups", "Резервы"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.secondary)
                 Spacer()
@@ -347,15 +329,16 @@ public struct PopoverView: View {
                     }.buttonStyle(.plain).foregroundColor(.accentColor).disabled(engine.isSwitching)
                 }
             }
-            if engine.settings.backupMode != .wifi { backupDeviceLine(l) }
-            if engine.settings.backupMode == .wifi || multiple { backupWiFiLine(l) }
+            ForEach(engine.settings.backups) { target in
+                backupEntry(target, l)
+            }
             if unavailable {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 14)).foregroundColor(.orange)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(l.t("Backup unavailable", "Резерв недоступен"))
+                        Text(l.t("No backup available", "Нет доступных резервов"))
                             .font(.system(size: 12, weight: .semibold))
                         if let detail = engine.backupDetail {
                             Text(detail).fixedSize(horizontal: false, vertical: true)
@@ -407,8 +390,7 @@ public struct PopoverView: View {
         let color: Color = healthy ? .green : (ch.status == .offline ? .red : .orange)
         let name = ch.connectionName
         let network = ch.isHomeWiFi ? l.t("Primary network", "Основная сеть") :
-            ((engine.canReturnHome || engine.settings.matchesBackupDevice(ch) ||
-              (engine.settings.wirelessReady && ch.ssid == engine.settings.wireless.deviceName)) ?
+            ((engine.canReturnHome || engine.settings.backupRank(ch) != nil) ?
              l.t("Backup connection", "Резервный канал") : l.t("Current connection", "Текущее подключение"))
         return ConnectionSection {
             HStack(spacing: 10) {
@@ -441,7 +423,7 @@ public struct PopoverView: View {
             Button { chartMetric = .score; tab = .history } label: {
                 VStack(spacing: 5) {
                     QualityTrace(samples: ch.history, now: now, interval: engine.settings.pingIntervalSec)
-                        .frame(height: 63)
+                        .frame(height: engine.backupUnavailable ? 42 : 63)
                     HStack {
                         Text(l.t("Quality · 15 min", "Качество связи · 15 мин"))
                         Spacer()
@@ -554,7 +536,7 @@ public struct PopoverView: View {
                 // A saved name alone does not establish current reachability.
                 return (l.t("Backup Wi-Fi configured", "Запасной Wi-Fi настроен"), .blue)
             }
-            if engine.settings.wireless.enabled && engine.settings.routingPolicy == .preferHome {
+            if !engine.settings.backups.isEmpty && engine.settings.routingPolicy == .preferHome {
                 return (l.t("Set up backup", "Выберите запасную сеть"), .orange)
             }
             if backupChannels.contains(where: { $0.isSwitchable && $0.httpOK && $0.status == .degraded }) {

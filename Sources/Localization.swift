@@ -289,7 +289,7 @@ public struct L10n {
     }
     public var guideFeaturesSteps: [String] {
         [
-            t("Choose a primary Wi-Fi network and a backup in Settings. USB → Wi-Fi tries a working phone over USB first, then your selected Wi-Fi.", "В настройках укажи основную сеть и резерв. В режиме «USB → Wi-Fi» сначала проверяется телефон по кабелю, затем выбранная сеть Wi-Fi."),
+            t("Set your primary network and add backup networks or devices in order. LinkPulse tries the first available backup and moves on if the connection fails.", "Выбери основную сеть и добавь резервы в нужном порядке. Если первый канал недоступен или не работает, LinkPulse попробует следующий."),
             t("Turn on Automatic switching on the dashboard. Two low measurements in a row trigger failover. A network change can interrupt a call.", "Включи «Автопереключение» на главном экране. Если скорость дважды подряд окажется ниже порога, LinkPulse попробует перейти на резерв. Смена сети может прервать звонок."),
             t("An orange warning beside the current network means no backup is available. Open LinkPulse to see why. A nearby Wi-Fi network still needs an internet check on connection.", "Оранжевый треугольник рядом с именем сети означает, что резерв недоступен. Открой LinkPulse, чтобы узнать причину. Интернет в другой сети Wi-Fi можно проверить только при подключении."),
             t("Turn off Automatic switching for monitoring only. To block manual switches as well, choose More → Lock connection. Open Charts and history for details.", "Для наблюдения выключи автопереключение. Чтобы исключить и ручную смену сети, выбери «… → Закрепить подключение». Подробности есть в разделе «Графики и история»."),

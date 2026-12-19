@@ -51,52 +51,135 @@ struct SpeedEvidence: Equatable {
 }
 
 struct WirelessSettings: Codable, Equatable {
-    var enabled = false
-    var deviceID = HotspotDevice.savedNetworkID
-    var deviceName = ""
-    var retryMinutes = 5
+    var enabled = true
+    var deviceID = HotspotDevice.savedNetworkID {
+        didSet {
+            if !oldValue.utf8.elementsEqual(deviceID.utf8) { keychainNetworks = nil }
+        }
+    }
+    var deviceName = "" {
+        didSet {
+            if !oldValue.utf8.elementsEqual(deviceName.utf8) { keychainNetworks = nil }
+        }
+    }
     // The exact two SSID byte sequences the user selected. Never store a passphrase.
     var keychainNetworks: [Data]? = nil
     var usesSavedWiFi: Bool { deviceID == HotspotDevice.savedNetworkID }
     var needsDiscovery: Bool { enabled && !usesSavedWiFi }
+
+    // SSIDs are byte sequences. Swift's ordinary String equality also accepts
+    // canonically equivalent Unicode spellings, which can be distinct networks.
+    func sameNetwork(as other: Self) -> Bool {
+        deviceID.utf8.elementsEqual(other.deviceID.utf8) &&
+            deviceName.utf8.elementsEqual(other.deviceName.utf8)
+    }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sameNetwork(as: rhs) && lhs.enabled == rhs.enabled && lhs.keychainNetworks == rhs.keychainNetworks
+    }
     func configured(home: String) -> Bool {
         enabled && !deviceID.isEmpty && !deviceName.isEmpty && HotspotDevice.validSavedName(home) &&
-        home != deviceName && (!usesSavedWiFi || HotspotDevice.validSavedName(deviceName))
+        !home.utf8.elementsEqual(deviceName.utf8) && (!usesSavedWiFi || HotspotDevice.validSavedName(deviceName))
+    }
+}
+
+enum BackupTarget: Equatable, Identifiable, Codable {
+    case device(String)
+    case wifi(WirelessSettings)
+
+    // Keep identity stable across edits to permissions and across list moves.
+    var id: String {
+        switch self {
+        case .device(let key): return "device:" + Data(key.utf8).base64EncodedString()
+        case .wifi(let config):
+            if config.usesSavedWiFi { return "ssid:" + Data(config.deviceName.utf8).base64EncodedString() }
+            return "hotspot:" + Data(config.deviceID.utf8).base64EncodedString()
+        }
+    }
+
+    var wifiConfig: WirelessSettings? {
+        if case .wifi(let config) = self { return config }
+        return nil
+    }
+
+    func matches(_ channel: NetworkChannel) -> Bool {
+        guard !channel.isHomeWiFi else { return false }
+        switch self {
+        case .wifi(let config):
+            return config.enabled && channel.kind == .wifi && !config.deviceName.isEmpty &&
+                channel.ssid?.utf8.elementsEqual(config.deviceName.utf8) == true
+        case .device(let key):
+            guard channel.kind != .wifi else { return false }
+            switch key {
+            case "usb:any": return channel.isUSBPhone
+            case "usb:iphone": return channel.kind == .iphoneUSB
+            case "usb:android": return channel.kind == .androidUSB
+            default: return channel.policyKey.utf8.elementsEqual(key.utf8)
+            }
+        }
+    }
+
+    func label(_ l: L10n) -> String {
+        switch self {
+        case .wifi(let config): return config.deviceName
+        case .device("usb:any"): return l.t("Phone via USB", "Телефон по USB")
+        case .device("usb:iphone"): return "iPhone USB"
+        case .device("usb:android"): return "Android USB"
+        case .device(let key): return key.split(separator: ":", maxSplits: 1).last.map(String.init) ?? key
+        }
     }
 }
 
 extension AppSettings {
-    private var selectedNetworks: [Data] {
-        [Data(homeWiFiSSID.utf8), Data(wireless.deviceName.utf8)]
+    var hasDeviceBackups: Bool { backups.contains { $0.wifiConfig == nil } }
+    var wifiBackups: [WirelessSettings] { backups.compactMap(\.wifiConfig) }
+
+    func canAdd(_ target: BackupTarget) -> Bool {
+        guard !backups.contains(where: { $0.id == target.id }) else { return false }
+        switch target {
+        case .wifi(let config):
+            return config.enabled && !config.deviceID.isEmpty && !config.deviceName.isEmpty &&
+                (!config.usesSavedWiFi || HotspotDevice.validSavedName(config.deviceName)) &&
+                !config.deviceName.utf8.elementsEqual(homeWiFiSSID.utf8) &&
+                !wifiBackups.contains { $0.deviceName.utf8.elementsEqual(config.deviceName.utf8) }
+        case .device("usb:any"):
+            return !backups.contains(.device("usb:iphone")) && !backups.contains(.device("usb:android"))
+        case .device("usb:iphone"), .device("usb:android"):
+            return !backups.contains(.device("usb:any"))
+        case .device(let key):
+            return (key.hasPrefix("svc:") && key.utf8.count > 4) || (key.hasPrefix("if:") && key.utf8.count > 3)
+        }
     }
 
-    var useWiFiKeychain: Bool {
-        get { wirelessReady && wireless.usesSavedWiFi && wireless.keychainNetworks == selectedNetworks }
-        set {
-            wireless.keychainNetworks = newValue && wirelessReady && wireless.usesSavedWiFi
-                ? selectedNetworks : nil
+    func backupRank(_ channel: NetworkChannel) -> Int? {
+        backups.firstIndex { $0.matches(channel) }
+    }
+    func matchesBackupDevice(_ channel: NetworkChannel) -> Bool {
+        channel.kind != .wifi && backupRank(channel) != nil
+    }
+
+    private func keychainPair(_ config: WirelessSettings) -> [Data] {
+        [Data(homeWiFiSSID.utf8), Data(config.deviceName.utf8)]
+    }
+    func allowsKeychain(for config: WirelessSettings) -> Bool {
+        guard routingPolicy == .preferHome, config.usesSavedWiFi, config.configured(home: homeWiFiSSID) else { return false }
+        return wifiBackups.contains {
+            $0.enabled && $0.sameNetwork(as: config) && $0.keychainNetworks == keychainPair(config)
         }
+    }
+    mutating func setKeychain(_ enabled: Bool, for config: WirelessSettings) {
+        guard let i = backups.firstIndex(where: { $0.wifiConfig?.sameNetwork(as: config) == true }),
+              var current = backups[i].wifiConfig else { return }
+        let allowed = enabled && routingPolicy == .preferHome && current.usesSavedWiFi && current.configured(home: homeWiFiSSID)
+        current.keychainNetworks = allowed ? keychainPair(current) : nil
+        backups[i] = .wifi(current)
     }
 
     var thresholdPolicy: Bool { routingPolicy == .preferHome && limits.active && speedtestIntervalSec > 0 }
     var transferBytes: Int { (speedtestSizeKB + InterfaceProber.uploadSizeKB(speedtestSizeKB)) * 1024 }
     var wirelessReady: Bool {
-        backupMode != .device && routingPolicy == .preferHome && wireless.configured(home: homeWiFiSSID)
+        routingPolicy == .preferHome && wifiBackups.contains { $0.configured(home: homeWiFiSSID) }
     }
-    var browseHotspots: Bool { backupMode != .device && routingPolicy == .preferHome && wireless.needsDiscovery }
-    func matchesBackupDevice(_ channel: NetworkChannel) -> Bool {
-        guard !channel.isHomeWiFi else { return false }
-        switch backupMode {
-        case .wifi: return false
-        case .automatic: return channel.isUSBPhone
-        case .device:
-            switch backupDevice {
-            case "usb:iphone": return channel.kind == .iphoneUSB
-            case "usb:android": return channel.kind == .androidUSB
-            default: return !backupDevice.isEmpty && channel.policyKey == backupDevice
-            }
-        }
-    }
+    var browseHotspots: Bool { routingPolicy == .preferHome && wifiBackups.contains(where: \.needsDiscovery) }
     var lowSpeedReason: String {
         L10n(lang: language).t("Home Wi-Fi below speed limit twice", "Скорость основной сети дважды упала ниже порога")
     }
@@ -112,8 +195,10 @@ extension NetworkChannel {
     }
 
     func preferredBackup(over other: NetworkChannel, settings: AppSettings) -> Bool {
-        if settings.routingPolicy == .preferHome, isUSBPhone != other.isUSBPhone {
-            return isUSBPhone
+        if settings.routingPolicy == .preferHome {
+            let mine = settings.backupRank(self) ?? Int.max
+            let theirs = settings.backupRank(other) ?? Int.max
+            if mine != theirs { return mine < theirs }
         }
         let ownPriority = settings.links[policyKey]?.priority ?? 0
         let otherPriority = settings.links[other.policyKey]?.priority ?? 0
@@ -138,13 +223,17 @@ struct WirelessSession: Equatable {
     var deviceID: String
     var home: String
     var nextCheck: Date
-    func matches(_ settings: AppSettings) -> Bool {
-        settings.wirelessReady && settings.wireless.deviceID == deviceID &&
-            settings.homeWiFiSSID.utf8.elementsEqual(home.utf8) && phoneSSID != home && !phoneSSID.isEmpty &&
-            (!settings.wireless.usesSavedWiFi || settings.wireless.deviceName.utf8.elementsEqual(phoneSSID.utf8))
+    func configuration(in settings: AppSettings) -> WirelessSettings? {
+        guard settings.routingPolicy == .preferHome, settings.homeWiFiSSID.utf8.elementsEqual(home.utf8),
+              !phoneSSID.isEmpty, !phoneSSID.utf8.elementsEqual(home.utf8) else { return nil }
+        return settings.wifiBackups.first {
+            $0.configured(home: home) && $0.deviceID.utf8.elementsEqual(deviceID.utf8) &&
+                (!$0.usesSavedWiFi || $0.deviceName.utf8.elementsEqual(phoneSSID.utf8))
+        }
     }
+    func matches(_ settings: AppSettings) -> Bool { configuration(in: settings) != nil }
     func mayReturn(_ settings: AppSettings, ssid: String?, now: Date, mode: FailoverMode) -> Bool {
-        matches(settings) && mode == .auto && ssid == phoneSSID && now >= nextCheck
+        matches(settings) && mode == .auto && ssid?.utf8.elementsEqual(phoneSSID.utf8) == true && now >= nextCheck
     }
 }
 
