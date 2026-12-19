@@ -38,9 +38,9 @@ struct ScreenshotRenderer {
             serviceName: "Wi-Fi",
             ipAddress: "192.168.1.42",
             gateway: "192.168.1.1",
-            ssid: "Home_WiFi",
+            ssid: "Home",
             kind: .wifi,
-            customName: "Home Wi-Fi",
+            customName: nil,
             isActive: true,
             isHomeWiFi: true,
             status: .healthy,
@@ -117,10 +117,10 @@ struct ScreenshotRenderer {
             )
         ]
 
-        let demoSettings = AppSettings(
+        var demoSettings = AppSettings(
             language: .en,
-            homeWiFiSSID: "Home_WiFi",
-            speedtestIntervalSec: 120,
+            homeWiFiSSID: "Home",
+            speedtestIntervalSec: 30,
             speedtestSizeKB: 512,
             pingIntervalSec: demoInterval,
             pingPacketCount: 4,
@@ -134,18 +134,25 @@ struct ScreenshotRenderer {
             manualHomeInterfaces: []
         )
 
+        demoSettings.wireless = WirelessSettings(enabled: true, deviceName: "Home-5G")
+        wifiChannel.uploadMbps = 12.5
+        wifiChannel.lastUploadTestAt = now
         wifiChannel.speedHistory = [ChartPoint(timestamp: now, value: 48.2)]
-        let engine = FailoverEngine(
-            demoChannels: [wifiChannel, iphoneChannel, androidChannel],
-            demoEvents: demoEvents,
-            mode: .auto,
-            isAuthorized: true,
-            settings: demoSettings
-        )
-
+        let engine = FailoverEngine(demoChannels: [wifiChannel], settings: demoSettings, demoWiFiVisible: true)
         renderTab(.dashboard, engine: engine, to: "\(outDir)/dashboard.png")
         renderTab(.settings, engine: engine, to: "\(outDir)/settings.png")
         renderTab(.guide, engine: engine, to: "\(outDir)/guide.png")
+        var localized = demoSettings
+        localized.language = .ru
+        let ruEngine = FailoverEngine(demoChannels: [wifiChannel], settings: localized, demoWiFiVisible: true)
+        let warning = FailoverEngine(demoChannels: [wifiChannel], settings: localized, demoWiFiVisible: false)
+        let usb = FailoverEngine(demoChannels: [wifiChannel, iphoneChannel], settings: localized, demoWiFiVisible: true)
+        renderTab(.dashboard, engine: ruEngine, to: "\(outDir)/dashboard-ru.png", light: true)
+        renderTab(.settings, engine: ruEngine, to: "\(outDir)/settings-ru.png", light: true)
+        renderTab(.dashboard, engine: warning, to: "\(outDir)/warning-ru.png")
+        renderTab(.dashboard, engine: usb, to: "\(outDir)/usb-ru.png")
+        renderTab(.settings, engine: warning, to: "\(outDir)/warning-settings-ru.png")
+        renderTab(.history, engine: usb, to: "\(outDir)/history-ru.png", light: true)
         if CommandLine.arguments.contains("--stress") {
             let sample = wifiHistory.map { ChartPoint(timestamp: $0.timestamp, value: Double($0.score)) }
             let previews = VStack(spacing: 16) {
@@ -159,8 +166,6 @@ struct ScreenshotRenderer {
             ru.language = .ru
             let alternate = FailoverEngine(demoChannels: [wifiChannel, iphoneChannel, androidChannel],
                                             demoEvents: demoEvents, settings: ru)
-            renderTab(.dashboard, engine: alternate, to: "\(outDir)/dashboard-ru.png")
-            renderTab(.settings, engine: alternate, to: "\(outDir)/settings-ru.png")
             let plot = NSHostingView(rootView: ChannelPlot(engine: engine, ch: wifiChannel, metric: .constant(.speed)))
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 200),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
@@ -186,30 +191,31 @@ struct ScreenshotRenderer {
     }
 
     @MainActor
-    static func renderTab(_ tab: PopoverTab, engine: FailoverEngine, to path: String) {
-        let size = NSSize(width: 404, height: 610)
+    static func renderTab(_ tab: PopoverTab, engine: FailoverEngine, to path: String, light: Bool = false) {
+        let size = PopoverView.panelSize
         let root = ZStack {
-            RoundedRectangle(cornerRadius: 14)
-                .fill(Color(red: 0.115, green: 0.125, blue: 0.145))
+            RoundedRectangle(cornerRadius: 21, style: .continuous)
+                .fill(light ? Color(red: 0.92, green: 0.93, blue: 0.95) : Color(red: 0.115, green: 0.125, blue: 0.145))
             PopoverView(engine: engine, initialTab: tab, onQuitAndRestore: {})
         }
         .frame(width: size.width, height: size.height)
         .overlay(
-            RoundedRectangle(cornerRadius: 14)
+            RoundedRectangle(cornerRadius: 21, style: .continuous)
                 .stroke(Color.white.opacity(0.14), lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .preferredColorScheme(.dark)
+        .clipShape(RoundedRectangle(cornerRadius: 21, style: .continuous))
+        .preferredColorScheme(light ? .light : .dark)
+        .environment(\.controlActiveState, .key)
         .environment(\.displayScale, 2)
 
-        render(root, size: size, to: path)
+        render(root, size: size, to: path, light: light)
     }
 
     @MainActor
-    static func render<V: View>(_ root: V, size: NSSize, to path: String) {
+    static func render<V: View>(_ root: V, size: NSSize, to path: String, light: Bool = false) {
         let hosting = NSHostingView(rootView: root)
         hosting.frame = NSRect(origin: .zero, size: size)
-        hosting.appearance = NSAppearance(named: .darkAqua)
+        hosting.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
 
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
@@ -218,7 +224,7 @@ struct ScreenshotRenderer {
             defer: false
         )
         window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .darkAqua)
+        window.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
         window.backgroundColor = .clear
         window.isOpaque = false
         window.contentView = hosting

@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SDK_PATH="$(xcrun --show-sdk-path)"
-OUT_DIR="$ROOT_DIR/docs/screenshots"
+OUT_DIR="${LINKPULSE_PREVIEWS:-$ROOT_DIR/docs/screenshots}"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 BIN_OUT="$WORK_DIR/linkpulse_screenshot_bin"
@@ -47,6 +47,8 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
 echo "==> Rendering 2x Retina screenshots..."
 "$BIN_OUT" "$OUT_DIR" "$@"
 rm -f "$BIN_OUT"
+
+if [[ -n "${LINKPULSE_PREVIEWS:-}" ]]; then exit 0; fi
 
 echo "==> Exporting 256x256 app-icon.png..."
 TMP_ICONSET="$WORK_DIR/linkpulse_doc_iconset"

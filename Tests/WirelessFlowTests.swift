@@ -7,6 +7,9 @@ private final class SimulatedRadio: HotspotRouting {
     var backupKeychainFlags: [Bool] = []
     var homeKeychainFlags: [Bool] = []
     var wifiProblem: HotspotFailure?
+    var missingBackup = false
+    var missingPrimaryIP = false
+    var missingSSID = false
     var usb = false
     var usbActive = false
     var scanCount = 0
@@ -27,7 +30,10 @@ private final class SimulatedRadio: HotspotRouting {
     var ssid = "Home"
     var time = Date()
     var log: [String] = []
-    func currentSSID() -> String? { ssid }
+    func currentSSID() -> String? {
+        if (missingSSID && ssid == "Home") || (missingBackup && ssid == "Phone") { return nil }
+        return ssid
+    }
     func joinPhone(id: String) async throws -> String {
         guard id == "42", !devices.isEmpty else { throw HotspotFailure.noDevice }
         ssid = "Phone"
@@ -56,6 +62,7 @@ private final class SimulatedRadio: HotspotRouting {
             ipAddress: ssid == "Home" ? "192.168.0.2" : "172.20.10.2",
             gateway: ssid == "Home" ? "192.168.0.1" : "172.20.10.1", ssid: ssid,
             kind: .wifi, isPrimaryDefaultRoute: !usbActive && !waitingForRoute)]
+        if (ssid == "Home" && missingPrimaryIP) || (ssid == "Phone" && missingBackup) { networks.removeAll() }
         if usb {
             networks.append(DiscoveredInterface(interfaceName: "en5", serviceName: "iPhone USB",
                 hardwarePort: "iPhone USB", ipAddress: "172.20.10.3", gateway: "172.20.10.1",
@@ -89,6 +96,10 @@ func testWirelessFlow() async {
     await exerciseBackup(saved: true)
     await exerciseBackup(saved: true, lowPower: true)
     await testBackupSelection()
+    await testMissingPath(usb: false, missingSSID: false)
+    await testMissingPath(usb: false, missingSSID: true)
+    await testMissingPath(usb: true, missingSSID: true)
+    testDeviceAvailability()
     await trialSavedWiFi(joinFailure: .association, expecting: .association)
     await trialSavedWiFi(joinFailure: .keychainDenied, optIn: true, expecting: .keychainDenied)
     await trialSavedWiFi(routeDelay: 20, expecting: .noRoute)
@@ -154,6 +165,18 @@ private func trialSavedWiFi(joinFailure: HotspotFailure? = nil, routeDelay: Int 
             try? await Task.sleep(nanoseconds: 50_000_000)
             expect(engine.wifiCheck == .failed(.keychainDenied) && mock.scanCount == 1,
                    "A wake or background refresh cannot silently retry a denied request")
+            let relaunched = FailoverEngine(store: store, prober: transfers, radio: mock, discover: { mock.discover() })
+            expect(relaunched.wifiCheck == .failed(.keychainDenied) && relaunched.backupUnavailable,
+                   "A restart preserves a denied Keychain request for the configured Wi-Fi pair")
+            relaunched.stop()
+        }
+        if failure == .association || failure == .noInternet {
+            mock.wifiProblem = nil
+            mock.time.addTimeInterval(65)
+            await engine.runProbeCycle(forceSpeedtest: false)
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            expect(engine.wifiCheck == .visible && engine.backupUnavailable && engine.canTryWiFi,
+                   "A visible SSID cannot clear a failed trial without verifying connectivity")
         }
         engine.settings.language = .en
         expect(engine.trialMessage?.contains(failure.message(engine.l10n)) == true,
@@ -311,10 +334,114 @@ private func exerciseBackup(saved: Bool, lowPower: Bool = false) async {
     await tick()
     expect(mock.log == ["Phone", "Home", "Phone", "Home"] && !engine.canReturnHome &&
            engine.activeChannel?.ssid == "Home", "Both recovered measurements confirm home Wi-Fi")
+    if saved && !lowPower {
+        engine.setAutomaticSwitching(false)
+        let relaunched = FailoverEngine(store: store, prober: transfers, radio: mock, discover: { mock.discover() })
+        expect(relaunched.mode == .paused, "Monitoring only survives a restart")
+        relaunched.setMode(.locked)
+        relaunched.unlockConnection()
+        expect(relaunched.mode == .paused, "Unlocking preserves the user's monitoring preference")
+        relaunched.setAutomaticSwitching(true)
+        expect(!store.monitoringOnly && relaunched.mode == .auto, "The dashboard switch restores auto mode persistently")
+        relaunched.stop()
+    }
     expect(mock.savedRequests == (saved ? ["Phone", "Phone"] : []),
            "Use the selected backup method on the first attempt and retry")
     if !saved {
         expect(mock.backupKeychainFlags.isEmpty && mock.homeKeychainFlags == [false, false],
                "Instant Hotspot never permits Keychain use on failover, retry or return")
     }
+}
+
+@MainActor
+private func testMissingPath(usb: Bool, missingSSID: Bool) async {
+    let suite = "LinkPulse.NoRoute.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = SettingsStore(defaults: defaults)
+    var prefs = AppSettings.default
+    prefs.homeWiFiSSID = "Home"
+    prefs.wireless = .init(enabled: true, deviceName: "Phone")
+    store.saveSettings(prefs)
+    let mock = SimulatedRadio()
+    let transfers = SimulatedTransfer(radio: mock)
+    await transfers.restore()
+    var wired: [String] = []
+    let engine = FailoverEngine(store: store, prober: transfers, radio: mock, clock: { mock.time },
+        testRoute: { channel in
+            wired.append(channel.interfaceName)
+            mock.usbActive = true
+            return .success
+        }, discover: { mock.discover() })
+    defer { engine.stop() }
+    func tick() async {
+        mock.time = max(mock.time, Date())
+        await engine.runProbeCycle(forceSpeedtest: false)
+        for _ in 0..<120 {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+            if !engine.isSwitching && !engine.isProbing && !engine.isRunningSpeedtest { break }
+        }
+    }
+    mock.missingPrimaryIP = true
+    mock.missingSSID = true
+    await tick()
+    await tick()
+    expect(mock.log.isEmpty, "Do not switch from an unidentified location on startup")
+    mock.missingPrimaryIP = false
+    mock.missingSSID = false
+    await tick()
+    mock.missingPrimaryIP = true
+    mock.missingSSID = true
+    mock.time.addTimeInterval(120)
+    await tick()
+    await tick()
+    expect(mock.log.isEmpty, "An old home observation cannot trigger failover after travel")
+    mock.missingPrimaryIP = false
+    mock.missingSSID = false
+    mock.time = Date()
+    await tick()
+    mock.usb = usb
+    mock.missingPrimaryIP = true
+    mock.missingSSID = missingSSID
+    await tick()
+    expect(mock.log.isEmpty && wired.isEmpty, "A momentary loss of the primary address is tolerated")
+    await tick()
+    if usb {
+        expect(wired == ["en5"] && mock.log.isEmpty && engine.readyBackupDevice?.isActive == true,
+               "An available USB device wins when the primary IP and SSID disappear")
+    } else {
+        expect(mock.log == ["Phone"] && engine.canReturnHome && engine.activeChannel?.ssid == "Phone",
+               "Confirmed primary IP loss can switch to selected Wi-Fi even after disassociation")
+        if missingSSID {
+            mock.missingSSID = false
+            mock.missingPrimaryIP = false
+            mock.missingBackup = true
+            mock.time.addTimeInterval(16)
+            await tick()
+            await tick()
+            expect(mock.log == ["Phone", "Home"] && !engine.canReturnHome && engine.activeChannel?.ssid == "Home",
+                   "A disappearing wireless standby triggers an early return to a working primary")
+        } else {
+            mock.ssid = "Other Wi-Fi"
+            await tick()
+            expect(!engine.canReturnHome && mock.log == ["Phone"], "A manual network change cancels failback immediately")
+        }
+    }
+}
+
+@MainActor
+private func testDeviceAvailability() {
+    var prefs = AppSettings.default
+    prefs.homeWiFiSSID = "Home"
+    prefs.backupMode = .device
+    let phone = makeChannel(iface: "en5", service: "iPhone USB", kind: .iphoneUSB, isActive: false)
+    let guest = makeChannel(iface: "en0", service: "Wi-Fi", kind: .wifi, isActive: true, status: .offline, httpOK: false)
+    let denied = FailoverEngine(demoChannels: [guest, phone], isAuthorized: false, settings: prefs)
+    expect(denied.readyBackupDevice == nil && denied.backupUnavailable, "A connected but unauthorized USB device is not ready")
+    let usable = FailoverEngine(demoChannels: [guest, phone], isAuthorized: true, settings: prefs)
+    expect(usable.readyBackupDevice?.interfaceName == "en5" && !usable.backupUnavailable, "UI and engine agree on the available authorized USB device")
+    let decision = FailoverEngine.evaluateFailoverDecision(.init(mode: .auto, channels: [guest, phone],
+        activeInterface: guest.interfaceName, emergencyBadStreak: 1, betterCandidateStreak: [:],
+        homeHealthyStreak: 0, lastSwitchAt: nil, now: Date(), settings: prefs))
+    expect(decision.targetInterface == nil, "An unrelated broken Wi-Fi does not trigger a named home's USB policy")
 }

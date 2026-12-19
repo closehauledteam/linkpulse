@@ -183,24 +183,19 @@ public struct NetworkChannel: Identifiable, Equatable {
         return interfaceName
     }
 
+    /// The actual SSID wins over an alias, especially on a single Wi-Fi radio.
+    var connectionName: String {
+        if kind == .wifi {
+            guard let ssid, !ssid.isEmpty, ssid != "<redacted>" else { return "Wi-Fi" }
+            return ssid
+        }
+        if kind == .iphoneUSB { return "iPhone USB" }
+        if kind == .androidUSB { return "Android USB" }
+        return displayName
+    }
+
     public var menuBarShortName: String {
-        if let custom = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-            return String(custom.prefix(12))
-        }
-        switch kind {
-        case .wifi:
-            return "Wi-Fi"
-        case .iphoneUSB:
-            return "iPhone"
-        case .androidUSB:
-            return "Android"
-        case .ethernet:
-            return "LAN"
-        case .bluetooth:
-            return "BT"
-        case .other:
-            return interfaceName
-        }
+        MenuBarState.shortName(connectionName)
     }
 
     public var policyKey: String {
@@ -466,6 +461,16 @@ public final class SettingsStore {
 
     public init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
+    var monitoringOnly: Bool {
+        get { defaults.bool(forKey: "linkpulse.monitoringOnly") }
+        set { defaults.set(newValue, forKey: "linkpulse.monitoringOnly") }
+    }
+
+    var keychainDenied: Bool {
+        get { defaults.bool(forKey: "linkpulse.keychainDenied") }
+        set { defaults.set(newValue, forKey: "linkpulse.keychainDenied") }
+    }
+
     public func loadSettings() -> AppSettings {
         guard let data = defaults.data(forKey: settingsKey),
               let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) else {
@@ -544,6 +549,13 @@ extension NetworkChannel {
         return speed
     }
 
+    func freshUpload(at now: Date, settings: AppSettings) -> Double? {
+        let ttl = max(300, Double(settings.speedtestIntervalSec) * (isActive ? 2 : 8))
+        guard let date = lastUploadTestAt, now.timeIntervalSince(date) >= -1,
+              now.timeIntervalSince(date) < ttl, let speed = Metric.valid(uploadMbps), speed > 0 else { return nil }
+        return speed
+    }
+
     func confidence(at now: Date, settings: AppSettings) -> ScoreConfidence {
         guard lastProbeAt != nil, httpOK || avgPingMs != nil else { return .unavailable }
         if freshSpeed(at: now, settings: settings) != nil { return .measured }
@@ -568,5 +580,62 @@ struct SpeedTestState: Equatable {
         let delay = failures == 1 ? 30 : failures == 2 ? 60 : interval
         next = interval > 0 ? now.addingTimeInterval(Double(delay)) : nil
         phase = error.map(SpeedPhase.failed) ?? (interval > 0 ? .scheduled : .manual)
+    }
+}
+
+/// Single source of truth for the macOS status item, independent of AppKit.
+struct MenuBarState {
+    enum Indicator: Equatable { case normal, backupMissing, offline, idle }
+    let indicator: Indicator
+    let title: String
+    let connection: String
+
+    static func shortName(_ name: String) -> String {
+        // SSIDs may contain line breaks and directional controls. Only sanitize
+        // the display string, never the identifier used to select the network.
+        let text = name.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) &&
+            !CharacterSet.newlines.contains($0) &&
+            !(0x202A...0x202E).contains($0.value) && !(0x2066...0x2069).contains($0.value)
+        }
+        let clean = String(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return "Wi-Fi" }
+        return clean.count <= 18 ? clean : String(clean.prefix(11)) + "…" + String(clean.suffix(6))
+    }
+
+    init(active: NetworkChannel?, mode: FailoverMode, settings: AppSettings,
+         missingBackup: Bool, switching: Bool, now: Date = Date()) {
+        let l = L10n(lang: settings.language)
+        guard let active else {
+            connection = switching ? l.t("Switching…", "Переключение…") : l.t("No network", "Нет сети")
+            indicator = switching ? .idle : .offline
+            title = connection
+            return
+        }
+        connection = active.connectionName
+        indicator = active.status == .offline ? .offline :
+            (missingBackup ? .backupMissing : .normal)
+        let name = active.menuBarShortName
+        var parts = [String]()
+        let warn = indicator == .backupMissing || indicator == .offline
+        if warn || settings.menuMetric == .connection ||
+            (settings.menuMetric != .minimal && !settings.compactMenuBar) {
+            parts.append(name)
+        }
+        if !warn {
+            let speed = active.freshSpeed(at: now, settings: settings)
+                .map { String(format: $0 < 1 ? "%.1fM" : "%.0fM", $0) }
+            let ping = active.avgPingMs.map { "\(Metric.rounded($0)) " + l.unitMs }
+            switch settings.menuMetric {
+            case .automatic: if let value = speed ?? ping { parts.append(value) }
+            case .score: parts.append(String(active.score))
+            case .latency: parts.append(ping ?? "—")
+            case .connection, .minimal: break
+            case .combined: parts.append((speed ?? "—") + " · " + (ping ?? "—"))
+            }
+        }
+        if mode == .locked { parts.append("🔒") }
+        if mode == .paused { parts.append("Ⅱ") }
+        title = parts.joined(separator: "  ")
     }
 }

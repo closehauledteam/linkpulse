@@ -289,10 +289,10 @@ public struct L10n {
     }
     public var guideFeaturesSteps: [String] {
         [
-            t("Auto (↻) follows the selected policy. An emergency requires two bad checks and a fresh backup. Switching can interrupt active sessions.", "В режиме «Авто» (↻) LinkPulse действует по выбранным правилам. При двух неудачных проверках он ищет резерв. Смена сети может прервать звонок."),
-            t("Lock (🔒) — freezes the active link during important calls (Zoom / Meet) while continuing background monitoring.", "«Закрепить» (🔒) оставляет текущее подключение, например на время звонка. Проверки продолжаются."),
-            t("Pause (⏸) — disables auto-switching while keeping live monitoring and manual 1-click switching.", "«Пауза» (⏸) отключает автоматическую смену сети. Мониторинг и ручной выбор остаются доступны."),
-            t("Home Wi-Fi (🏠) — mark your home network and choose Prefer home Wi-Fi to return after three stable checks.", "Отметьте основную сеть значком домика (🏠). В режиме приоритета основной сети LinkPulse вернётся к ней, когда качество восстановится."),
+            t("Choose a primary Wi-Fi network and a backup in Settings. USB → Wi-Fi tries a working phone over USB first, then your selected Wi-Fi.", "В настройках укажи основную сеть и резерв. В режиме «USB → Wi-Fi» сначала проверяется телефон по кабелю, затем выбранная сеть Wi-Fi."),
+            t("Turn on Automatic switching on the dashboard. Two low measurements in a row trigger failover. A network change can interrupt a call.", "Включи «Автопереключение» на главном экране. Если скорость дважды подряд окажется ниже порога, LinkPulse попробует перейти на резерв. Смена сети может прервать звонок."),
+            t("An orange warning beside the current network means no backup is available. Open LinkPulse to see why. A nearby Wi-Fi network still needs an internet check on connection.", "Оранжевый треугольник рядом с именем сети означает, что резерв недоступен. Открой LinkPulse, чтобы узнать причину. Интернет в другой сети Wi-Fi можно проверить только при подключении."),
+            t("Turn off Automatic switching for monitoring only. To block manual switches as well, choose More → Lock connection. Open Charts and history for details.", "Для наблюдения выключи автопереключение. Чтобы исключить и ручную смену сети, выбери «… → Закрепить подключение». Подробности есть в разделе «Графики и история»."),
             t("Comfort Score (0–100) — logarithmic download speed base minus penalties for packet loss (−2.5 per %), high ping (>60 ms), and jitter (>20 ms).", "Оценка от 0 до 100 учитывает скорость приёма данных, потери пакетов, задержку и её колебания."),
             t("Quit & Restore Network attempts to undo changes made by LinkPulse. Pending restoration is retried at launch.", "При выходе LinkPulse пытается вернуть исходные настройки сети. Если это не удалось, приложение повторит попытку при следующем запуске.")
         ]

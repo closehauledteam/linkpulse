@@ -1,11 +1,109 @@
 import SwiftUI
+import CoreWLAN
 import ServiceManagement
+
+// Keep the popover material visible under grouped system controls.
+struct ConnectionSection<Content: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9, content: content)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .font(.system(size: 12))
+            .controlSize(.small)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 11)
+            .background {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white.opacity(scheme == .dark ? 0.065 : 0.55))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.075), lineWidth: 0.75)
+                    }
+            }
+    }
+}
+
+struct ConnectionTitle: View {
+    let title: String
+    let icon: String
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.accentColor)
+                .frame(width: 19, height: 20)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+        }
+    }
+}
+
+// Save only a complete edit. The automatic engine must not react to individual keystrokes.
+struct WiFiNameField: View {
+    let l: L10n
+    let label: String
+    let placeholder: String
+    let choices: [String]
+    let saved: String
+    @Binding var name: String
+    let canSave: Bool
+    let save: () -> Void
+
+    var body: some View {
+        let changed = !name.utf8.elementsEqual(saved.utf8)
+        HStack(spacing: 7) {
+            TextField(placeholder, text: $name)
+                .font(.system(size: 13, weight: .medium))
+                .controlSize(.regular)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel(label)
+                .onSubmit { if canSave { save() } }
+            if changed || canSave {
+                Button { name = saved } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(l.t("Undo edit", "Отменить ввод"))
+                .accessibilityLabel(l.t("Undo edit", "Отменить ввод"))
+                Button(l.saveButton, action: save)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSave)
+                    .fixedSize()
+            } else if !choices.isEmpty {
+                Menu {
+                    ForEach(choices, id: \.self) { ssid in
+                        Button {
+                            name = ssid
+                            save()
+                        } label: {
+                            if saved.utf8.elementsEqual(ssid.utf8) {
+                                Label(ssid, systemImage: "checkmark")
+                            } else {
+                                Text(verbatim: ssid)
+                            }
+                        }
+                    }
+                } label: {
+                    Text(l.t("Known networks", "Из списка"))
+                }
+                .fixedSize()
+                .accessibilityLabel(l.t("Known Wi-Fi networks", "Известные сети Wi-Fi"))
+            }
+        }
+    }
+}
 
 public struct SettingsView: View {
     @ObservedObject public var engine: FailoverEngine
     public let onBack: () -> Void
     @State private var homeSSIDInput: String = ""
     @State private var pingHostInput: String = ""
+    @State private var knownNetworks: [String] = []
+    @State private var noCurrentNetwork = false
 
     public init(engine: FailoverEngine, onBack: @escaping () -> Void) {
         self.engine = engine
@@ -16,47 +114,13 @@ public struct SettingsView: View {
 
     public var body: some View {
         let l = engine.l10n
-        VStack(alignment: .leading, spacing: 12) {
-            ZStack {
-                Text(l.settingsTitle)
-                    .font(.system(size: 13, weight: .semibold))
-
-                HStack {
-                    Button(action: onBack) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "chevron.left")
-                            Text(l.backButton)
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                    }
-                    .buttonStyle(.plain)
-                    Spacer()
-                }
-            }
-
+        VStack(alignment: .leading, spacing: 9) {
+            navigationBar(l)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    Picker(l.languageLabel, selection: $engine.settings.language) {
-                        ForEach(AppLanguage.allCases) { lang in
-                            Text(lang.displayName).tag(lang)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .controlSize(.small)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        homeNetwork(l)
-                        Divider()
-                        backupChoice(l)
-                        FailoverSettingsView(engine: engine, hotspot: engine.hotspot)
-                    }
-                    .font(.system(size: 12))
-                    .controlSize(.small)
-                    .padding(10)
-                    .background(Color.primary.opacity(0.05))
-                    .cornerRadius(10)
-
+                    homeNetwork(l)
+                    FailoverSettingsView(engine: engine, hotspot: engine.hotspot, knownNetworks: knownNetworks,
+                                         homeEdited: !homeSSIDInput.utf8.elementsEqual(engine.settings.homeWiFiSSID.utf8))
                     DisclosureGroup {
                         VStack(alignment: .leading, spacing: 12) {
                             secondarySettings(l)
@@ -67,12 +131,64 @@ public struct SettingsView: View {
                         Text(l.t("Advanced", "Дополнительно"))
                             .font(.system(size: 12, weight: .semibold))
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 4)
                 }
-                .padding(.bottom, 8)
+                .padding(.bottom, 10)
             }
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .task(id: engine.isWiFiLocationAuthorized) {
+            // Profile names only, never ask for passwords or scan the air on opening Settings.
+            guard engine.isWiFiLocationAuthorized, Bundle.main.bundleURL.pathExtension == "app" else {
+                knownNetworks = []
+                return
+            }
+            let networks = await Task.detached(priority: .utility) {
+                let profiles = CWWiFiClient.shared().interface()?.configuration()?.networkProfiles
+                let names: [String] = profiles?.compactMap { item in
+                    guard let profile = item as? CWNetworkProfile,
+                          let ssid = profile.ssid, HotspotDevice.validSavedName(ssid),
+                          profile.security != .none, profile.security != .WEP,
+                          profile.security != .dynamicWEP else { return nil }
+                    return ssid
+                } ?? []
+                return Set(names).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            }.value
+            if !Task.isCancelled { knownNetworks = networks }
+        }
+    }
+
+    private func navigationBar(_ l: L10n) -> some View {
+        ZStack {
+            Text(l.settingsTitle).font(.system(size: 15, weight: .semibold))
+            HStack {
+                Button(action: onBack) {
+                    Label(l.backButton, systemImage: "chevron.left")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.accentColor)
+                Spacer()
+                Menu {
+                    Picker(l.languageLabel, selection: $engine.settings.language) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label(engine.settings.language.rawValue.uppercased(), systemImage: "globe")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help(l.languageLabel)
+                .accessibilityLabel(l.languageLabel + " · " + engine.settings.language.displayName)
+            }
+        }
+        .frame(height: 27)
     }
 
     private func hint(_ text: String, warning: Bool = false) -> some View {
@@ -86,48 +202,53 @@ public struct SettingsView: View {
     private func homeNetwork(_ l: L10n) -> some View {
         let home = engine.settings.homeWiFiSSID
         let changed = !homeSSIDInput.utf8.elementsEqual(home.utf8)
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(l.t("Primary Wi-Fi", "Основная сеть Wi-Fi"))
-                    .fontWeight(.semibold)
-                Spacer(minLength: 0)
+        let backup = engine.settings.backupMode == .device ? "" : engine.settings.wireless.deviceName
+        return ConnectionSection {
+            HStack {
+                ConnectionTitle(title: l.t("Primary Wi-Fi", "Основная сеть Wi-Fi"), icon: "wifi")
+                Spacer(minLength: 4)
                 if !engine.canReturnHome {
                     Button(l.t("Use current Wi-Fi", "Использовать текущую")) {
                         if let ssid = engine.hotspot.currentSSID() ?? engine.channels.first(where: { $0.kind == .wifi })?.ssid,
-                           !ssid.isEmpty {
+                           HotspotDevice.validSavedName(ssid) {
                             homeSSIDInput = ssid
                             saveHomeSSID()
                         } else if !engine.isWiFiLocationAuthorized {
                             engine.requestWiFiLocationAccess()
                         } else {
+                            noCurrentNetwork = true
                             engine.checkBackups()
                         }
                     }
+                    .buttonStyle(.borderless)
                     .disabled(engine.isSwitching)
+                    .fixedSize()
                 }
             }
-
-            HStack(spacing: 6) {
-                TextField(l.t("Network name", "Название сети"), text: $homeSSIDInput)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel(l.t("Primary Wi-Fi name", "Название основной сети"))
-                    .onSubmit { saveHomeSSID() }
-
-                Button(l.saveButton) { saveHomeSSID() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!changed || !validHomeInput || engine.isSwitching)
-            }
-            .onChange(of: home) { homeSSIDInput = $0 }
+            WiFiNameField(l: l, label: l.t("Primary Wi-Fi name", "Название основной сети"),
+                          placeholder: l.t("Network name", "Название сети"),
+                          choices: knownNetworks.filter { $0 != backup }, saved: home,
+                          name: $homeSSIDInput, canSave: changed && validHomeInput, save: saveHomeSSID)
+                .disabled(engine.isSwitching)
+                .onChange(of: home) { homeSSIDInput = $0 }
+                .onChange(of: homeSSIDInput) { _ in noCurrentNetwork = false }
 
             if !validHomeInput {
-                hint(l.t("Use a Wi-Fi name of up to 32 bytes, different from the backup.",
-                         "Укажи название до 32 байт, которое отличается от запасной сети."), warning: true)
+                hint(homeSSIDInput == backup
+                        ? l.t("Primary and backup Wi-Fi must differ.", "Основная и резервная сети должны отличаться.")
+                        : l.t("Enter a Wi-Fi name of up to 32 bytes.", "Название сети не должно превышать 32 байта."),
+                     warning: true)
+            } else if noCurrentNetwork {
+                hint(l.t("Connect the Mac to Wi-Fi first.", "Сначала подключи Mac к сети Wi-Fi."), warning: true)
             }
             if #available(macOS 14, *), !engine.isWiFiLocationAuthorized {
-                hint(l.t("macOS requires Location access to identify Wi-Fi networks.",
-                         "Чтобы узнать название Wi-Fi, macOS требует доступ к геолокации."))
-                Button(l.t("Allow Location access", "Разрешить геолокацию")) {
-                    engine.requestWiFiLocationAccess()
+                HStack(spacing: 8) {
+                    hint(l.t("macOS needs Location access to identify Wi-Fi.",
+                             "Для определения сети Wi-Fi нужен доступ к геолокации."))
+                    Button(l.t("Allow Location", "Разрешить геолокацию")) {
+                        engine.requestWiFiLocationAccess()
+                    }
+                    .fixedSize()
                 }
             }
         }
@@ -141,73 +262,8 @@ public struct SettingsView: View {
 
     private func saveHomeSSID() {
         guard validHomeInput, !engine.isSwitching else { return }
+        noCurrentNetwork = false
         engine.settings.homeWiFiSSID = homeSSIDInput
-    }
-
-    private var selectedBackupMode: Binding<BackupMode> {
-        Binding(get: { engine.settings.backupMode }, set: { mode in
-            var next = engine.settings
-            next.backupMode = mode
-            next.wireless.enabled = mode != .device
-            engine.settings = next
-        })
-    }
-
-    private func backupChoice(_ l: L10n) -> some View {
-        let mode = engine.settings.backupMode
-        let title = l.t("Backup connection", "Резервный канал")
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(title).fontWeight(.semibold)
-            Picker(title, selection: selectedBackupMode) {
-                Text("Wi-Fi").tag(BackupMode.wifi)
-                Text(l.t("Device", "Устройство")).tag(BackupMode.device)
-                Text("USB → Wi-Fi").tag(BackupMode.automatic)
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .disabled(engine.isSwitching)
-
-            if mode == .device { devicePicker(l) }
-            if mode != .wifi && !engine.isAuthorized {
-                HStack(spacing: 8) {
-                    hint(l.t("Until revoked, your account can change network order and the default route without a password.",
-                             "До отмены разрешения твоя учётная запись сможет без пароля менять порядок сетей и основной маршрут."))
-                    Button(mode == .automatic
-                           ? l.t("Allow USB…", "Разрешить USB…")
-                           : l.t("Allow switching…", "Разрешить…")) {
-                        Task { await engine.authorizeSystemSwitching() }
-                    }
-                    .disabled(engine.isSwitching)
-                    .fixedSize()
-                }
-            }
-        }
-    }
-
-    private func devicePicker(_ l: L10n) -> some View {
-        let selected = engine.settings.backupDevice
-        var seen: Set<String> = ["usb:iphone", "usb:android"]
-        let choices = engine.channels.filter { ch in
-            !ch.isHomeWiFi && !(ch.kind == .wifi && ch.ssid == engine.settings.homeWiFiSSID) &&
-                seen.insert(ch.policyKey).inserted
-        }
-        let missing = !seen.contains(selected)
-        let display = selected.split(separator: ":", maxSplits: 1).last.map(String.init) ?? selected
-        return Picker(l.t("Backup device", "Резервное устройство"),
-                      selection: $engine.settings.backupDevice) {
-            Text("iPhone USB").tag("usb:iphone")
-            Text("Android USB").tag("usb:android")
-            if missing {
-                Text(display + l.t(" · Disconnected", " · Отключено")).tag(selected)
-            }
-            ForEach(choices, id: \.policyKey) { channel in
-                Text(channel.displayName + " · " + channel.interfaceName).tag(channel.policyKey)
-            }
-        }
-        .labelsHidden()
-        .lineLimit(1)
-        .frame(maxWidth: .infinity)
-        .disabled(engine.isSwitching)
     }
 
     private func secondarySettings(_ l: L10n) -> some View {
@@ -262,8 +318,10 @@ public struct SettingsView: View {
                 Text(l.chartPing).tag(MenuMetric.latency)
                 Text(l.t("Speed + ping", "Скорость и пинг")).tag(MenuMetric.combined)
                 Text(l.t("Connection", "Подключение")).tag(MenuMetric.connection)
-                Text(l.t("Dot only", "Только точка")).tag(MenuMetric.minimal)
+                Text(l.t("Icon only", "Только значок")).tag(MenuMetric.minimal)
             }.controlSize(.small)
+            hint(l.t("If the backup is unavailable, the menu bar always shows the current connection.",
+                     "Если резерв недоступен, в строке меню всегда видно название текущего подключения."))
             if engine.settings.menuMetric != .minimal && engine.settings.menuMetric != .connection {
                 Toggle(l.t("Hide connection name", "Скрыть название сети"), isOn: $engine.settings.compactMenuBar)
                     .font(.system(size: 11.5))

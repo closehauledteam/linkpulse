@@ -1,6 +1,7 @@
 import Foundation
 
 func testTransferPolicy() {
+    testMenuBarState()
     let now = Date(timeIntervalSinceReferenceDate: 700_000_000)
     var config = AppSettings.default
     config.homeWiFiSSID = "TP-Link_AFAC"
@@ -68,7 +69,8 @@ func testTransferPolicy() {
     }
     func decision(_ wifi: NetworkChannel, backup: NetworkChannel? = nil, onPhone: Bool = false,
                   settings: AppSettings? = nil, mode: FailoverMode = .auto, switched: Date? = nil,
-                  fresh: Set<String> = ["en0", "en5"], others: [NetworkChannel] = []) -> FailoverDecisionOutput {
+                  fresh: Set<String> = ["en0", "en5"], others: [NetworkChannel] = [],
+                  emergencyStreak: Int = 0) -> FailoverDecisionOutput {
         var local = wifi
         var mobile = backup ?? phone
         local.isActive = !onPhone
@@ -80,7 +82,7 @@ func testTransferPolicy() {
         return FailoverEngine.evaluateFailoverDecision(.init(
             mode: mode, channels: [local, mobile] + others,
             activeInterface: onPhone ? mobile.interfaceName : local.interfaceName,
-            freshlyProbedInterfaces: fresh, emergencyBadStreak: 0, betterCandidateStreak: [:],
+            freshlyProbedInterfaces: fresh, emergencyBadStreak: emergencyStreak, betterCandidateStreak: [:],
             homeHealthyStreak: 0, lastSwitchAt: switched, now: now, settings: settings ?? config))
     }
     let slow = home(100, 1)
@@ -177,6 +179,29 @@ func testTransferPolicy() {
     unhealthy.httpOK = false
     expect(decision(unhealthy, onPhone: true).targetInterface == nil, "A recovered throughput needs healthy internet")
 
+    var failedUSB = phone
+    failedUSB.httpOK = false
+    failedUSB.status = .offline
+    let emergencyReturn = decision(slow, backup: failedUSB, onPhone: true, emergencyStreak: 1)
+    expect(emergencyReturn.targetInterface == "en0" && emergencyReturn.isHomeFailback,
+           "Two USB internet failures restore even a slow working home Wi-Fi")
+    expect(decision(slow, backup: failedUSB, onPhone: true).targetInterface == nil &&
+           decision(slow, backup: unavailable, onPhone: true, emergencyStreak: 1).targetInterface == nil,
+           "One failed USB probe or packet loss alone cannot force a slow home return")
+    var lossyHome = slow
+    lossyHome.packetLossPct = 95
+    var excludedHome = config
+    excludedHome.links[slow.policyKey, default: LinkPolicy()].allowAutomatic = false
+    expect(decision(unhealthy, backup: failedUSB, onPhone: true, emergencyStreak: 1).targetInterface == nil &&
+           decision(lossyHome, backup: failedUSB, onPhone: true, emergencyStreak: 1).targetInterface == nil &&
+           decision(slow, backup: failedUSB, onPhone: true, settings: excludedHome, emergencyStreak: 1).targetInterface == nil &&
+           decision(slow, backup: failedUSB, onPhone: true, fresh: ["en5"], emergencyStreak: 1).targetInterface == nil,
+           "Emergency home return requires fresh working internet, acceptable loss and permission")
+    var slowUSB = phone
+    slowUSB.transferEvidence = slow.transferEvidence
+    expect(!slowUSB.usableBackup(at: now, settings: config, allowSlowHome: true),
+           "Emergency exception does not admit a slow non-home backup")
+
     config.wireless = WirelessSettings(enabled: true, deviceID: "device-a", deviceName: "Phone", retryMinutes: 7)
     let session = WirelessSession(phoneSSID: "Phone", deviceID: "device-a", home: config.homeWiFiSSID, nextCheck: now)
     expect(!session.mayReturn(config, ssid: "Phone", now: now.addingTimeInterval(-1), mode: .auto) &&
@@ -220,4 +245,33 @@ func testTransferPolicy() {
     let sanitized = roundTrip(config)
     expect(sanitized?.limits.recoveryUp == 2.5 && sanitized?.wireless.retryMinutes == 1,
            "Decoding enforces hysteresis and bounds the retry period")
+}
+
+private func testMenuBarState() {
+    var wifi = makeChannel(iface: "en0", service: "Wi-Fi", kind: .wifi, isActive: true)
+    wifi.customName = "Alias"
+    var config = AppSettings.default
+    config.language = .ru
+    func status(_ active: NetworkChannel?, missing: Bool = false, switching: Bool = false) -> MenuBarState {
+        MenuBarState(active: active, mode: .auto, settings: config, missingBackup: missing, switching: switching)
+    }
+    expect(status(wifi).title.hasPrefix("TP-Link_AFAC"), "Menu bar identifies the Wi-Fi network rather than the adapter or an alias")
+    for option in [MenuMetric.minimal, .automatic, .connection, .score, .combined, .latency] {
+        config.menuMetric = option
+        config.compactMenuBar = true
+        let absent = status(wifi, missing: true)
+        expect(absent.indicator == .backupMissing && absent.title == wifi.ssid,
+               "Missing backup forces a warning and the active SSID in \(option) mode")
+    }
+    config.menuMetric = .minimal
+    expect(status(wifi).title.isEmpty && status(wifi).indicator == .normal, "A restored backup clears the override")
+    let usb = makeChannel(iface: "en5", service: "USB", kind: .iphoneUSB, isActive: true)
+    expect(status(usb, missing: true).title == "iPhone USB", "Physical backup is named accurately")
+    wifi.status = .offline
+    expect(status(wifi, missing: true).indicator == .offline && status(wifi).title == wifi.ssid,
+           "An offline current connection keeps the SSID and takes priority")
+    expect(status(nil).title == "Нет сети" && status(nil, switching: true).indicator == .idle,
+           "No current route never shows a previous SSID")
+    expect(MenuBarState.shortName("A\nB") == "AB" && MenuBarState.shortName("WirelessNetworkName-Guest").hasSuffix("-Guest"),
+           "Long network names preserve the distinguishing suffix and cannot introduce line breaks")
 }

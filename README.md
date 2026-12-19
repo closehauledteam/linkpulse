@@ -1,14 +1,24 @@
-# LinkPulse 1.2.3 · Home Wi-Fi and iPhone
+# LinkPulse 1.2.4 · Wi-Fi and USB failover for macOS
 
-This fork of [LinkPulse](https://github.com/KaKyHaC/linkpulse) adds active upload tests, independent download and upload limits, and optional wireless failover to a nearby iPhone. The Wi-Fi network can use any ISP.
+This fork of [LinkPulse](https://github.com/KaKyHaC/linkpulse) monitors a primary Wi-Fi network. When download or upload speed drops twice in a row, it tries the selected backup. Choose a device, another Wi-Fi network, or a USB phone followed by Wi-Fi. Two networks sharing one internet provider cannot protect against the same upstream outage.
+
+| Active connection | No usable backup | Settings |
+|---|---|---|
+| ![Current Wi-Fi and speed](docs/screenshots/dashboard-ru.png) | ![Warning on the dashboard](docs/screenshots/warning-ru.png) | ![Primary, backup and speed limits](docs/screenshots/settings-ru.png) |
+
+These previews use simulated measurements. See the [English dashboard](docs/screenshots/dashboard.png), [English settings](docs/screenshots/settings.png), [USB readiness](docs/screenshots/usb-ru.png) and [charts](docs/screenshots/history-ru.png).
 
 ## Set up the Mac
 
 1. Run `./scripts/test.sh`, then `./scripts/build.sh` with the macOS command line tools. Copy `build/LinkPulse.app` to Applications. This local build is ad-hoc signed. Launch LinkPulse from Applications. It lives in the menu bar and opens Settings on first launch.
-2. Connect to the home Wi-Fi, allow Location access to identify its name, then click **Use current Wi-Fi**. Check the exact name before continuing. Choose **Auto** and **Prefer primary Wi-Fi**.
-3. In **Switch on low speed**, set the lower and return limits in Mbps. Click **Apply** after editing. Set a lower limit to zero to ignore that direction.
-4. Choose the **Backup connection**. **Wi-Fi** switches only to the selected network. **Device** selects iPhone USB, Android USB or a specific network service. **USB → Wi-Fi** first checks a working USB phone and uses the selected Wi-Fi network if USB is unavailable. An orange indicator identifies a missing backup even when the primary link is healthy. During an outage, LinkPulse sends one reminder if the backup cannot be used.
-5. The interface supports English and Russian. On upgrade, the former Ukrainian preference migrates to Russian. Use **Pause** to keep monitoring while suspending automatic switching. **Lock** also blocks manual switches.
+2. Connect to the primary Wi-Fi, allow Location access to identify its name, then click **Use current Wi-Fi**. Check the exact name before continuing. Keep **Prefer primary Wi-Fi** under Advanced.
+3. Choose a **Backup connection**. **USB** lets you select an iPhone, Android phone or a network service. **Wi-Fi** uses the network you select. **USB → Wi-Fi** tries a working USB phone first, then the selected Wi-Fi.
+4. In **Switch on low speed**, adjust the lower and return limits in Mbps. Click **Apply** after editing. Set a lower limit to zero to ignore that direction.
+5. Turn on **Automatic switching** on the dashboard. Turn it off for monitoring only. This choice survives a restart. **More → Lock connection** also blocks manual switches. Settings are available in English and Russian.
+
+An orange triangle and the current connection name appear in the menu bar when no configured backup is usable, even in the minimal layout. Red indicates an outage. Open the dashboard for the reason. A visible Wi-Fi name only confirms radio coverage. A failed association or internet check stays flagged until a verified join or a configuration change. LinkPulse sends one reminder per incident if the primary connection fails and no backup works.
+
+Two consecutive checks with a missing route can also trigger a switch. If the SSID disappears, LinkPulse requires a recent observation of the configured network, Wi-Fi name access and no other active route. Selecting a different Wi-Fi yourself cancels an automatic return. If USB loses internet twice, a verified working primary network can restore service even below the usual return speed.
 
 | Trigger | Initial values |
 |---|---|
@@ -20,62 +30,17 @@ This fork of [LinkPulse](https://github.com/KaKyHaC/linkpulse) adds active uploa
 
 **USB** offers simultaneous monitoring. Turn on Personal Hotspot, plug in the iPhone, trust your Mac and turn off *Disable unless needed* for iPhone USB. This route uses the original LinkPulse account-wide administrator rule explained below. It is not installed during the build. With thresholds enabled and home selected, scheduled mobile tests are off by default. You can enable them and set a daily test budget for that link. Health probes verify that the backup can reach the internet.
 
-**Saved Wi-Fi** accepts the exact name of a WPA2 or WPA3 Personal network, including a phone hotspot. Join it once in macOS, save it and return to your main Wi-Fi. LinkPulse first relies on the saved macOS profile unless you opt into Keychain access. It checks visibility about once a minute and when you click **Check**. Visibility alone does not establish internet access. **Test Wi-Fi switch** connects to the selected network, checks HTTPS, then tries to reconnect to the primary network. This test can interrupt calls and use mobile data. If it fails, LinkPulse distinguishes joining Wi-Fi, obtaining an IPv4 route and reaching the internet. A slow DHCP response leaves all three HTTPS attempts available. If macOS cannot join, first reconnect from the Mac Wi-Fi menu and check the saved password.
+**Saved Wi-Fi** accepts the exact name of a WPA2 or WPA3 Personal network, including a phone hotspot. Join it once in macOS, save it and return to your main Wi-Fi. LinkPulse first relies on the saved macOS profile unless you opt into Keychain access. It checks visibility about once a minute and when you click **Check**. Visibility alone does not establish internet access. **Test switch** connects to the selected network, checks HTTPS, then tries to reconnect to the primary network. This test can interrupt calls and use mobile data. If it fails, LinkPulse distinguishes joining Wi-Fi, obtaining an IPv4 route and reaching the internet. A slow DHCP response leaves all three HTTPS attempts available. If macOS cannot join, first reconnect from the Mac Wi-Fi menu and check the saved password.
 
-**Use Keychain** is off by default. If macOS cannot join a saved protected network by name, enable this option for the displayed pair and run a test. macOS may ask you to allow access separately for each network. LinkPulse uses CoreWLAN to retrieve the exact network's saved password locally during association and pass it to the Wi-Fi interface. It does not write passwords to settings, command arguments, or logs. Changing either network name clears this selection. The periodic visibility check never looks up a password. If access is denied, use **Check** to retry.
+**Use Keychain** is off by default. If macOS cannot join a saved protected network by name, enable this option for the displayed pair and run a test. macOS may ask you to allow access separately for each network. LinkPulse uses CoreWLAN to retrieve the exact network's saved password locally during association and pass it to the Wi-Fi interface. It does not write passwords to settings, command arguments, or logs. Changing either network name clears this selection. The periodic visibility check never looks up a password. A denied request stays blocked across restarts. Click **Check** to allow a later retry, then choose **Test switch** when ready.
 
 **Instant Hotspot** is an additional method in the Wi-Fi picker. Use the same Apple Account, enable Wi-Fi and Bluetooth on both devices, and turn off Maximize Compatibility on iPhone. Select the phone on the Mac. No extra iOS app, administrator rule or saved hotspot password is needed. The home network must already be saved in macOS and protected with WPA2 or WPA3. The iPhone must support WPA3. The optional Apple Sharing interface is private and can change with macOS updates. If discovery is unavailable, use USB.
 
-One Wi-Fi radio cannot test home and phone simultaneously. By default the Mac tries the saved home network every five minutes during a wireless session it started. If the home check fails, the app attempts to reconnect to the selected backup. The backup must still be nearby and discoverable. Changing networks can interrupt calls, VPN or SSH. Trying another network manually cancels automatic return. Avoid automatic rechecks during critical sessions by choosing Pause.
+One Wi-Fi radio cannot test home and phone simultaneously. By default the Mac tries the saved home network every five minutes during a wireless session it started. If the home check fails, the app attempts to reconnect to the selected backup. The backup must still be nearby and discoverable. Changing networks can interrupt calls, VPN or SSH. Trying another network manually cancels automatic return. Avoid automatic rechecks during critical sessions by turning off **Automatic switching**.
 
 **Data use.** Every paired test downloads 512 KiB and sends up to 256 KiB of newly generated random data to Cloudflare by default. At 30-second intervals that is about 90 MiB per active hour per tested interface, plus protocol overhead and extra confirmations. Use the per-connection cap or a longer interval to reduce traffic. Manual tests override caps. A short transfer is an estimate, including server response time. Missing or invalid measurements never count as a successful recovery. In Auto, the primary connection still gets speed checks in Low Power Mode while threshold switching is enabled. Disabled tests or exhausted budgets can delay decisions. IPv6-only networks are not supported.
 
 The tests cover simulated wireless switching and recovery, transfer accounting, routing decisions and callback handling. They do not prove compatibility with every combination of phone, carrier, VPN and macOS version. See [NOTICE.md](NOTICE.md) for attribution.
-
----
-
-## Upstream features and screenshots
-
-The images below show the original 1.1.6 interface. In this fork the new transfer limits take precedence over the original relative-speed rule in **Prefer primary Wi-Fi** when speed testing is enabled.
-
-
-<p align="center">
-  <img src="Resources/LinkPulse.png" width="96" height="96" alt="LinkPulse Icon" />
-</p>
-
-<h1 align="center">LinkPulse</h1>
-
-<p align="center">
-  <strong>Multi-link internet failover &amp; live telemetry for the macOS menu bar.</strong><br/>
-  Built for blackouts, overloaded cell towers, and unstable ISPs — monitors Wi-Fi, iPhone USB, and Android USB in parallel.
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/macOS-12.0%2B-0A84FF?style=flat-square&logo=apple&logoColor=white" alt="macOS 12.0+" />
-  <img src="https://img.shields.io/badge/Architecture-Universal%20(Intel%20%2B%20Apple%20Silicon)-34C759?style=flat-square" alt="Universal Binary" />
-  <img src="https://img.shields.io/badge/Swift-5.7%20%2F%20SwiftUI-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
-  <img src="https://img.shields.io/badge/Languages-English%20%7C%20%D0%A3%D0%BA%D1%80%D0%B0%D1%97%D0%BD%D1%81%D1%8C%D0%BA%D0%B0-5856D6?style=flat-square" alt="EN | UK" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-lightgrey?style=flat-square" alt="MIT License" /></a>
-</p>
-
----
-
-## Screenshots
-
-<table>
-  <tr>
-    <td align="center"><strong>Dashboard</strong></td>
-    <td align="center"><strong>Settings</strong></td>
-    <td align="center"><strong>USB Setup Guide &amp; FAQ</strong></td>
-  </tr>
-  <tr>
-    <td><img src="docs/screenshots/dashboard.png" alt="LinkPulse Dashboard" /></td>
-    <td><img src="docs/screenshots/settings.png" alt="LinkPulse Settings" /></td>
-    <td><img src="docs/screenshots/guide.png" alt="LinkPulse Setup Guide" /></td>
-  </tr>
-</table>
-
-В этой версии доступны [панель состояния](docs/screenshots/dashboard-ru.png) и [настройки](docs/screenshots/settings-ru.png) на русском языке.
 
 ---
 
@@ -91,15 +56,14 @@ Changing networks can change your public IP. Calls, SSH sessions and VPNs may re
 
 | Policy | Behaviour |
 |---|---|
-| Prefer home Wi-Fi (default) | Keep a qualifying home connection. Return after three fresh qualifying checks. Priority return requires a fresh speed measurement of at least 3 Mbps. |
+| Prefer home Wi-Fi (default) | Keep a qualifying home connection. Return after three fresh qualifying checks. When automatic speed checks are enabled, priority return requires a fresh result of at least 3 Mbps. |
 | Best quality | Compare all eligible connections without giving a home network special treatment. |
 | Failover only | Switch automatically only after a confirmed problem. Use Select to return manually. |
 
 Emergency switching requires two bad checks and a fresh HTTPS-confirmed alternative. The second check polls all connections. Emergency changes have a 15-second cooldown. Quality upgrades require current speed results on both links and four fresh superior health checks and respect a separate cooldown (45 seconds by default). When several emergency backups qualify, higher priority wins, then higher score.
 
-- **Auto** uses the selected policy. **Lock** prevents manual and automatic switches by LinkPulse. Right-click the lock for a timer. **Pause** leaves monitoring and manual switching available.
-- **Check now** refreshes health for all connections. The lightning button requests a speed test on all channels. Speed tests run independently of routing decisions.
-- **Protected** indicates a recently healthy eligible backup with automatic switching enabled. The system may still reject a change. LinkPulse checks the resulting default IPv4 interface before recording a confirmed switch.
+- **Check** refreshes backup availability. **Measure** runs a speed test on the current connection. **More → Test all connections** tests every channel.
+- **Charts and history** shows the individual connections, their metrics and recent switches. LinkPulse checks the resulting default IPv4 interface before recording a confirmed switch.
 - **Quit & Restore Network** attempts to restore settings changed by LinkPulse. The app retries pending recovery on startup and respects external reordering. Legacy snapshots without an ownership marker are discarded.
 
 Settings also offer six menu bar layouts and an optional login item on macOS 13 and later. The telemetry chart shows Score, Ping, Speed, Loss and Jitter. The loss chart shows individual probes, while the summary uses recent measurements.
@@ -116,7 +80,7 @@ Low Power Mode reduces the ping count. In Auto, the primary connection with spee
 
 ## Charts and diagnostics
 
-Select a chart period of 5 minutes, 15 minutes, 1 hour or 24 hours. The horizontal axis spans the entire selected period and ends at **Now**. Vertical lines mark intervals of 1 minute, 3 minutes, 15 minutes or 6 hours respectively. When a prior measurement exists just before the window start, the curve enters smoothly from the left edge; on **5m Speed** with no in-window test, a fresh speed result (`< TTL`) renders as a dashed reference line, while a stale or failed result shows an empty state. [Compare all four periods using the same samples](docs/screenshots/chart-periods.png). Speed shows the first measured value immediately. **Test now** on Speed runs a manual download on the active connection only. The lightning button tests all connections. Both manual actions bypass scheduled test limits. Failed automatic tests are eligible for retries after 30 and 60 seconds, subject to health checks, power and traffic limits.
+Select a chart period of 5 minutes, 15 minutes, 1 hour or 24 hours. The horizontal axis spans the entire selected period and ends at **Now**. Vertical lines mark intervals of 1 minute, 3 minutes, 15 minutes or 6 hours respectively. When a prior measurement exists just before the window start, the curve enters smoothly from the left edge; on **5m Speed** with no in-window test, a fresh speed result (`< TTL`) renders as a dashed reference line, while a stale or failed result shows an empty state. [Compare all four periods using the same samples](docs/screenshots/chart-periods.png). Speed shows the first measured value immediately. **Test now** on Speed runs a manual download on the active connection only. The More menu offers a test of all connections. Both manual actions bypass scheduled test limits. Failed automatic tests are eligible for retries after 30 and 60 seconds, subject to health checks, power and traffic limits.
 
 Click the score for details. **Measured** uses a current speed result. **Estimated** uses HTTPS timing, ping, loss and jitter when available. **Stale** indicates an expired or invalidated speed result. **Unavailable** indicates insufficient connectivity data. A missing or invalid jitter sample is omitted. The chart uses the standard deviation reported by ping.
 

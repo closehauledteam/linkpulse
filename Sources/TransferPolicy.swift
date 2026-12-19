@@ -105,6 +105,12 @@ extension AppSettings {
 extension NetworkChannel {
     var isUSBPhone: Bool { kind == .iphoneUSB || kind == .androidUSB }
 
+    func usableBackup(at now: Date, settings: AppSettings, allowSlowHome: Bool = false) -> Bool {
+        isSwitchable && httpOK && status != .offline && effectiveLoss < settings.emergencyLossThresholdPct &&
+            settings.links[policyKey]?.allowAutomatic != false &&
+            ((allowSlowHome && isHomeWiFi) || !(transferEvidence.recent(now, settings) && transferEvidence.result == .low))
+    }
+
     func preferredBackup(over other: NetworkChannel, settings: AppSettings) -> Bool {
         if settings.routingPolicy == .preferHome, isUSBPhone != other.isUSBPhone {
             return isUSBPhone

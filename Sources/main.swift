@@ -27,10 +27,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pulseFrameIndex: Int = 0
     private let pulseFrameCount: Int = 12
     private var statusDotCache: [StatusDotCacheKey: NSImage] = [:]
+    private lazy var warningImage = statusSymbol("exclamationmark.triangle.fill", color: .systemOrange)
+    private lazy var offlineImage = statusSymbol("exclamationmark.circle.fill", color: .systemRed)
     private var globalMouseMonitor: Any?
     private var localKeyMonitor: Any?
 
-    private let panelSize = NSSize(width: 404, height: 610)
+    private let panelSize = PopoverView.panelSize
 
     @MainActor
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -64,7 +66,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
         visualEffect.wantsLayer = true
-        visualEffect.layer?.cornerRadius = 14
+        visualEffect.layer?.cornerRadius = 21
+        visualEffect.layer?.cornerCurve = .continuous
         visualEffect.layer?.masksToBounds = true
         visualEffect.layer?.borderWidth = 1
         visualEffect.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
@@ -211,17 +214,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     private func bindStatusItem() {
-        engine.$wifiCheck.combineLatest(engine.$isAuthorized, engine.$isSwitching)
+        // A failed join, lost permission, or a stale probe can affect readiness
+        // without changing the speed. Read the updated values after publication.
+        engine.objectWillChange
             .receive(on: RunLoop.main)
-            .sink { [weak self] _, _, _ in
-                self?.updateStatusItemTitle()
-                self?.updateStatusItemImage()
-            }
-            .store(in: &cancellables)
-
-        Publishers.CombineLatest3(engine.$channels, engine.$mode, engine.$settings)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _, _, _ in
+            .sink { [weak self] _ in
                 self?.updateStatusItemTitle()
                 self?.updateStatusItemImage()
             }
@@ -256,50 +253,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func statusSymbol(_ name: String, color: NSColor) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+            .applying(.init(paletteColors: [color]))
+        let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        symbol?.isTemplate = false
+        return symbol
+    }
+
+    @MainActor
+    private var menuState: MenuBarState {
+        MenuBarState(active: engine.activeChannel, mode: engine.mode, settings: engine.settings,
+                     missingBackup: engine.backupUnavailable, switching: engine.isSwitching)
+    }
+
     @MainActor
     private func updateStatusItemImage() {
         guard let button = statusItem?.button else { return }
-        let frame: Int? = engine.isRunningSpeedtest ? pulseFrameIndex : nil
-        guard let active = engine.activeChannel else {
-            button.image = cachedStatusDotImage(color: .systemGray, colorKey: -1, frameIndex: frame)
-            return
+        // Keep the warning shape visible throughout a speed test, including
+        // when colour alone would be hard to distinguish in the menu bar.
+        switch menuState.indicator {
+        case .offline: button.image = offlineImage
+        case .backupMissing: button.image = warningImage
+        case .normal, .idle:
+            let active = engine.activeChannel
+            let frame = engine.isRunningSpeedtest ? pulseFrameIndex : nil
+            let color = active.map { HealthColor.nsColor(score: $0.score, status: $0.status) } ?? .systemGray
+            button.image = cachedStatusDotImage(color: color, colorKey: active?.score ?? -1, frameIndex: frame)
         }
-        let warning = active.status != .offline && engine.backupUnavailable
-        let dotColor = warning ? NSColor.systemOrange : HealthColor.nsColor(score: active.score, status: active.status)
-        let colorKey = warning ? -3 : (active.status == .offline ? -2 : active.score)
-        button.image = cachedStatusDotImage(color: dotColor, colorKey: colorKey, frameIndex: frame)
     }
 
     @MainActor
     private func updateStatusItemTitle() {
         guard let button = statusItem?.button else { return }
-        guard let active = engine.activeChannel else {
-            button.title = " LinkPulse"
-            button.toolTip = nil
-            return
+        let state = menuState
+        let l = engine.l10n
+        var lines = [state.connection]
+        if let active = engine.activeChannel {
+            let speeds = [active.freshSpeed(at: Date(), settings: engine.settings).map { String(format: "↓ %.1f ", $0) + l.unitMbps },
+                          active.freshUpload(at: Date(), settings: engine.settings).map { String(format: "↑ %.1f ", $0) + l.unitMbps }]
+            let detail = speeds.compactMap { $0 }.joined(separator: "   ")
+            if !detail.isEmpty { lines.append(detail) }
+            if state.indicator == .offline { lines.append(l.t("No internet access", "Нет интернета")) }
         }
-
-        let lockSuffix = (engine.mode == .locked) ? " 🔒" : (engine.mode == .paused ? " ⏸" : "")
-        let speed = active.speedMbps.map { String(format: $0 < 1 ? "%.1fM" : "%.0fM", $0) }
-        let ping = active.avgPingMs.map { "\(Metric.rounded($0))ms" }
-        let metric: String
-        switch engine.settings.menuMetric {
-        case .automatic: metric = speed ?? ping ?? "—"
-        case .score: metric = String(active.score)
-        case .latency: metric = ping ?? "—"
-        case .connection: metric = active.menuBarShortName
-        case .minimal: metric = ""
-        case .combined: metric = (speed ?? "—") + " · " + (ping ?? "—")
-        }
-        let includeName = !engine.settings.compactMenuBar && ![MenuMetric.minimal, .connection].contains(engine.settings.menuMetric)
-        let text = (includeName ? " " + active.menuBarShortName : "") + (metric.isEmpty ? "" : " " + metric) + lockSuffix
-        button.toolTip = active.displayName + " · " + (speed ?? "—") + " · " + (ping ?? "—")
         if engine.settings.routingPolicy == .preferHome {
-            button.toolTip = (button.toolTip ?? "") + "\n" + engine.backupLabel + " · " +
-                (engine.backupDetail ?? engine.backupStatusText)
+            lines.append(l.t("Backup", "Резерв") + " · " + engine.backupLabel)
+            lines.append(engine.backupStatusText)
+            if let detail = engine.backupDetail { lines.append(detail) }
         }
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
-        button.attributedTitle = NSAttributedString(string: text, attributes: [.font: font])
+        let text = state.title.isEmpty ? "" : " " + state.title
+        if button.attributedTitle.string != text {
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+            button.attributedTitle = NSAttributedString(string: text, attributes: [.font: font])
+        }
+        button.toolTip = lines.joined(separator: "\n")
+        button.setAccessibilityLabel("LinkPulse. " + lines.joined(separator: ". "))
     }
 
     private func cachedStatusDotImage(color: NSColor, colorKey: Int, frameIndex: Int?) -> NSImage {
