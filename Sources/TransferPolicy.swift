@@ -55,6 +55,8 @@ struct WirelessSettings: Codable, Equatable {
     var deviceID = HotspotDevice.savedNetworkID
     var deviceName = ""
     var retryMinutes = 5
+    // The exact two SSID byte sequences the user selected. Never store a passphrase.
+    var keychainNetworks: [Data]? = nil
     var usesSavedWiFi: Bool { deviceID == HotspotDevice.savedNetworkID }
     var needsDiscovery: Bool { enabled && !usesSavedWiFi }
     func configured(home: String) -> Bool {
@@ -64,6 +66,18 @@ struct WirelessSettings: Codable, Equatable {
 }
 
 extension AppSettings {
+    private var selectedNetworks: [Data] {
+        [Data(homeWiFiSSID.utf8), Data(wireless.deviceName.utf8)]
+    }
+
+    var useWiFiKeychain: Bool {
+        get { wirelessReady && wireless.usesSavedWiFi && wireless.keychainNetworks == selectedNetworks }
+        set {
+            wireless.keychainNetworks = newValue && wirelessReady && wireless.usesSavedWiFi
+                ? selectedNetworks : nil
+        }
+    }
+
     var thresholdPolicy: Bool { routingPolicy == .preferHome && limits.active && speedtestIntervalSec > 0 }
     var transferBytes: Int { (speedtestSizeKB + InterfaceProber.uploadSizeKB(speedtestSizeKB)) * 1024 }
     var wirelessReady: Bool {
@@ -133,9 +147,9 @@ protocol HotspotRouting: AnyObject {
     var devices: [HotspotDevice] { get }
     func currentSSID() -> String?
     func joinPhone(id: String) async throws -> String
-    func joinSavedPhone(ssid: String) async throws -> String
+    func joinSavedPhone(ssid: String, useKeychain: Bool) async throws -> String
     func verifyBackup(home: String, backup: String) async throws
-    func joinHome(ssid: String) async throws
+    func joinHome(ssid: String, useKeychain: Bool) async throws
 }
 extension InstantHotspot: HotspotRouting {
     func verifyBackup(home: String, backup: String) async throws {

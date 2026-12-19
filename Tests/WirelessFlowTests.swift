@@ -4,6 +4,8 @@ import Foundation
 private final class SimulatedRadio: HotspotRouting {
     var devices = [HotspotDevice(id: "42", name: "Phone")]
     var savedRequests: [String] = []
+    var backupKeychainFlags: [Bool] = []
+    var homeKeychainFlags: [Bool] = []
     var wifiProblem: HotspotFailure?
     var usb = false
     var usbActive = false
@@ -32,7 +34,8 @@ private final class SimulatedRadio: HotspotRouting {
         log.append(ssid)
         return ssid
     }
-    func joinSavedPhone(ssid: String) async throws -> String {
+    func joinSavedPhone(ssid: String, useKeychain: Bool) async throws -> String {
+        backupKeychainFlags.append(useKeychain)
         savedRequests.append(ssid)
         if let wifiProblem { throw wifiProblem }
         guard ssid == "Phone" else { throw HotspotFailure.unknownPhone }
@@ -40,7 +43,8 @@ private final class SimulatedRadio: HotspotRouting {
         log.append(ssid)
         return ssid
     }
-    func joinHome(ssid: String) async throws {
+    func joinHome(ssid: String, useKeychain: Bool) async throws {
+        homeKeychainFlags.append(useKeychain)
         guard ssid == "Home" else { throw HotspotFailure.unknownHome }
         self.ssid = ssid
         log.append(ssid)
@@ -79,19 +83,22 @@ private actor SimulatedTransfer: ChannelProbing {
 
 @MainActor
 func testWirelessFlow() async {
+    expect(AppSettings.default.wireless.keychainNetworks == nil && !AppSettings.default.useWiFiKeychain,
+           "New settings have no saved Keychain consent")
     await exerciseBackup(saved: false)
     await exerciseBackup(saved: true)
     await exerciseBackup(saved: true, lowPower: true)
     await testBackupSelection()
     await trialSavedWiFi(joinFailure: .association, expecting: .association)
+    await trialSavedWiFi(joinFailure: .keychainDenied, optIn: true, expecting: .keychainDenied)
     await trialSavedWiFi(routeDelay: 20, expecting: .noRoute)
-    await trialSavedWiFi(routeDelay: 4, httpsFailures: 2, expecting: nil)
-    await trialSavedWiFi(httpsFailures: 3, expecting: .noInternet)
+    await trialSavedWiFi(routeDelay: 4, httpsFailures: 2, optIn: true, expecting: nil)
+    await trialSavedWiFi(httpsFailures: 3, optIn: true, expecting: .noInternet)
 }
 
 @MainActor
 private func trialSavedWiFi(joinFailure: HotspotFailure? = nil, routeDelay: Int = 0,
-                            httpsFailures: Int = 0, expecting failure: HotspotFailure?) async {
+                            httpsFailures: Int = 0, optIn: Bool = false, expecting failure: HotspotFailure?) async {
     let suite = "LinkPulse.Trial.\(UUID())"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -101,6 +108,7 @@ private func trialSavedWiFi(joinFailure: HotspotFailure? = nil, routeDelay: Int 
     prefs.homeWiFiSSID = "Home"
     prefs.backupMode = .wifi
     prefs.wireless = .init(enabled: true, deviceID: HotspotDevice.savedNetworkID, deviceName: "Phone")
+    if optIn { prefs.useWiFiKeychain = true }
     store.saveSettings(prefs)
     let mock = SimulatedRadio()
     mock.routeDelay = routeDelay
@@ -128,6 +136,9 @@ private func trialSavedWiFi(joinFailure: HotspotFailure? = nil, routeDelay: Int 
            "Trial \(stage) finishes on the original Wi-Fi without a pending session")
     expect(mock.log == (joinFailure == nil ? ["Phone", "Home"] : []),
            "Trial \(stage) restores Home only after associating with Phone")
+    expect(engine.settings.useWiFiKeychain == optIn && mock.backupKeychainFlags == [optIn] &&
+           mock.homeKeychainFlags == (joinFailure == nil ? [optIn] : []),
+           "Trial \(stage) respects the saved pair's Keychain choice on each leg, including rollback")
     expect(mock.missingRoutes == routeDelay && mock.backupChecks == (httpsFailures > 0 ? 3 : 0),
            "Trial \(stage) counts route waits and backup HTTPS attempts separately")
     if let failure {
@@ -136,6 +147,14 @@ private func trialSavedWiFi(joinFailure: HotspotFailure? = nil, routeDelay: Int 
                "Trial \(stage) keeps a failure warning without recording a verified switch")
         expect(engine.trialMessage?.contains(reason) == true && engine.backupDetail?.contains(reason) == true,
                "Trial \(stage) shows the specific Russian failure reason")
+        if failure == .keychainDenied {
+            mock.wifiProblem = nil
+            mock.time.addTimeInterval(90)
+            engine.checkBackups(userInitiated: false)
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            expect(engine.wifiCheck == .failed(.keychainDenied) && mock.scanCount == 1,
+                   "A wake or background refresh cannot silently retry a denied request")
+        }
         engine.settings.language = .en
         expect(engine.trialMessage?.contains(failure.message(engine.l10n)) == true,
                "Trial \(stage) updates its result after changing language")
@@ -143,6 +162,14 @@ private func trialSavedWiFi(joinFailure: HotspotFailure? = nil, routeDelay: Int 
         expect(engine.events.map(\.toName) == ["Home", "Phone"] && !engine.backupUnavailable &&
                engine.trialMessage?.contains("Home → Phone → Home") == true,
                "The third HTTPS attempt succeeds after four route waits and the trial returns home")
+        engine.settings.homeWiFiSSID = "home"
+        expect(!engine.settings.useWiFiKeychain && store.loadSettings().wireless.keychainNetworks == nil,
+               "Even a case-only change to the primary SSID invalidates the consent")
+        engine.settings = prefs
+        expect(engine.settings.useWiFiKeychain, "The original saved pair carries its own explicit consent")
+        engine.settings.wireless.deviceName = "phone"
+        expect(!engine.settings.useWiFiKeychain && store.loadSettings().wireless.keychainNetworks == nil,
+               "Even a case-only change to the backup SSID invalidates the consent")
     }
 }
 
@@ -201,10 +228,15 @@ private func testBackupSelection() async {
     await tick()
     expect(engine.canTryWiFi && !engine.backupUnavailable && engine.wifiCheck == .visible,
            "A saved, visible standby can be tested without claiming internet access")
+    expect(mock.backupKeychainFlags == [false] && mock.homeKeychainFlags.isEmpty,
+           "The earlier unreachable backup attempt had no Keychain consent")
+    mock.backupKeychainFlags.removeAll()
     engine.tryWiFiAndReturn()
     await settle()
     expect(mock.log == ["Phone", "Home"] && mock.ssid == "Home" && engine.trialMessage?.contains("→") == true,
            "A manual test verifies the backup and returns to the original network")
+    expect(!engine.settings.useWiFiKeychain && mock.backupKeychainFlags == [false] &&
+           mock.homeKeychainFlags == [false], "A manual round trip never uses Keychain by default")
     engine.settings.backupMode = .device
     await settle()
     expect(engine.backupUnavailable && engine.backupLabel == "iPhone USB" && engine.backupPrompt == nil,
@@ -226,8 +258,15 @@ private func exerciseBackup(saved: Bool, lowPower: Bool = false) async {
     let store = SettingsStore(defaults: defaults)
     var prefs = AppSettings.default
     prefs.homeWiFiSSID = "Home"
-    prefs.wireless = .init(enabled: true, deviceID: saved ? HotspotDevice.savedNetworkID : "42",
+    prefs.wireless = .init(enabled: true, deviceID: HotspotDevice.savedNetworkID,
                            deviceName: "Phone", retryMinutes: 1)
+    if !saved {
+        prefs.useWiFiKeychain = true
+        prefs.wireless.deviceID = "42"
+        prefs.useWiFiKeychain = true
+        expect(!prefs.useWiFiKeychain && prefs.wireless.keychainNetworks == nil,
+               "An Instant Hotspot with the same name cannot inherit or enable saved Wi-Fi consent")
+    }
     store.saveSettings(prefs)
     let mock = SimulatedRadio()
     if saved { mock.devices = [] }
@@ -274,4 +313,8 @@ private func exerciseBackup(saved: Bool, lowPower: Bool = false) async {
            engine.activeChannel?.ssid == "Home", "Both recovered measurements confirm home Wi-Fi")
     expect(mock.savedRequests == (saved ? ["Phone", "Phone"] : []),
            "Use the selected backup method on the first attempt and retry")
+    if !saved {
+        expect(mock.backupKeychainFlags.isEmpty && mock.homeKeychainFlags == [false, false],
+               "Instant Hotspot never permits Keychain use on failover, retry or return")
+    }
 }

@@ -308,7 +308,13 @@ public struct LinkPolicy: Codable, Equatable {
 
 public struct AppSettings: Codable, Equatable {
     var limits = SpeedLimits()
-    var wireless = WirelessSettings()
+    var wireless = WirelessSettings() {
+        didSet {
+            if oldValue.deviceID != wireless.deviceID || !oldValue.deviceName.utf8.elementsEqual(wireless.deviceName.utf8) {
+                wireless.keychainNetworks = nil
+            }
+        }
+    }
     var backupMode: BackupMode = .automatic
     var backupDevice = "usb:iphone"
     public var saveHistory = true
@@ -317,7 +323,11 @@ public struct AppSettings: Codable, Equatable {
     public var routingPolicy: RoutingPolicy = .preferHome
     public var links: [String: LinkPolicy] = [:]
     public var language: AppLanguage
-    public var homeWiFiSSID: String
+    public var homeWiFiSSID: String {
+        didSet {
+            if !oldValue.utf8.elementsEqual(homeWiFiSSID.utf8) { wireless.keychainNetworks = nil }
+        }
+    }
     public var speedtestIntervalSec: Int
     public var speedtestSizeKB: Int
     public var pingIntervalSec: Int

@@ -243,6 +243,14 @@ struct FailoverSettingsView: View {
             } else if !backupSSID.utf8.elementsEqual(engine.settings.wireless.deviceName.utf8) {
                 note(l.t("Save to use the new network name.",
                          "Сохрани новое название сети."), warning: true)
+            } else if engine.settings.wirelessReady {
+                let pair = engine.settings.homeWiFiSSID + " ↔ " + backupSSID
+                Toggle(l.t("Use Keychain for ", "Пароли из Связки ключей для ") + pair,
+                       isOn: $engine.settings.useWiFiKeychain)
+                    .toggleStyle(.checkbox)
+                    .disabled(engine.isSwitching || hotspot.isJoining)
+                    .help(l.t("Use the saved Wi-Fi passwords only to join these two networks. macOS may ask for approval.",
+                              "Только для подключения к этим двум сетям. macOS может запросить доступ. При смене сети разрешение сбрасывается."))
             }
         }
     }

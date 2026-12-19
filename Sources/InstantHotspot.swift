@@ -4,6 +4,7 @@ import CoreWLAN
 import Darwin
 import Foundation
 import ObjectiveC
+import Security
 
 struct HotspotDevice: Identifiable, Hashable {
     let id: String
@@ -24,6 +25,7 @@ enum HotspotFailure: LocalizedError {
     case unavailable, noDevice, timeout, wake, busy, location, radio, changed, unknownHome
     case unknownPhone, sameNetwork, scan, noNetwork, security, instantSecurity, association, verification
     case noRoute, noInternet, slowHome
+    case keychainMissing, keychainDenied
 
     var errorDescription: String? {
         switch self {
@@ -47,6 +49,8 @@ enum HotspotFailure: LocalizedError {
         case .noRoute: return "Wi-Fi connected, but the Mac did not get an IPv4 address or a working route."
         case .noInternet: return "Wi-Fi connected, but the internet check failed."
         case .slowHome: return "Primary Wi-Fi has not passed the speed check yet."
+        case .keychainMissing: return "No saved Wi-Fi password was found. Join this network once in macOS and save the password."
+        case .keychainDenied: return "Keychain access was not granted. Click Check to retry."
         }
     }
 
@@ -73,6 +77,8 @@ enum HotspotFailure: LocalizedError {
         case .noRoute: return "Wi-Fi подключён, но Mac не получил IPv4-адрес или маршрут в интернет."
         case .noInternet: return "Wi-Fi подключён, но проверка интернета не прошла."
         case .slowHome: return "Основная сеть пока не прошла проверку скорости."
+        case .keychainMissing: return "Пароль Wi-Fi не найден. Подключись к сети в macOS и сохрани пароль."
+        case .keychainDenied: return "Нет доступа к Связке ключей. Нажми «Проверить», чтобы повторить."
         }
     }
 }
@@ -257,9 +263,9 @@ final class InstantHotspot: NSObject, ObservableObject {
         try await performJoin { try await self.wake(id) }
     }
 
-    func joinSavedPhone(ssid: String) async throws -> String {
+    func joinSavedPhone(ssid: String, useKeychain: Bool) async throws -> String {
         guard HotspotDevice.validSavedName(ssid) else { throw HotspotFailure.unknownPhone }
-        return try await performJoin { .saved(ssid, .unknownPhone) }
+        return try await performJoin { .saved(ssid, .unknownPhone, useKeychain) }
     }
 
     // This checks readiness only. It never requests access or joins a network.
@@ -269,9 +275,9 @@ final class InstantHotspot: NSObject, ObservableObject {
         try await RadioJoin.checkBackup(home: home, backup: backup)
     }
 
-    func joinHome(ssid: String) async throws {
+    func joinHome(ssid: String, useKeychain: Bool) async throws {
         guard HotspotDevice.validSavedName(ssid) else { throw HotspotFailure.unknownHome }
-        _ = try await performJoin { .saved(ssid, .unknownHome) }
+        _ = try await performJoin { .saved(ssid, .unknownHome, useKeychain) }
     }
 
     private func performJoin(_ choose: @escaping @MainActor () async throws -> RadioJoin) async throws -> String {
@@ -299,7 +305,7 @@ final class InstantHotspot: NSObject, ObservableObject {
 // preferences or diagnostic messages.
 private enum RadioJoin: Sendable {
     case phone(String, String)
-    case saved(String, HotspotFailure)
+    case saved(String, HotspotFailure, Bool)
 
     static func validSSID(_ ssid: String) -> Bool {
         (1...32).contains(ssid.utf8.count) && !ssid.contains("\0")
@@ -313,7 +319,7 @@ private enum RadioJoin: Sendable {
         case .phone(let network, let passphrase):
             ssid = network
             key = passphrase
-        case .saved(let network, let missing):
+        case .saved(let network, let missing, _):
             ssid = network
             key = nil
             guard try await Self.isSaved(network, on: wifi, interface: interface) else { throw missing }
@@ -327,9 +333,10 @@ private enum RadioJoin: Sendable {
         if let key {
             do { try wifi.associate(to: target, password: key) }
             catch { throw HotspotFailure.association }
+        } else if case .saved(_, _, true) = self {
+            try Self.joinUsingKeychain(target, on: wifi, ssid: bytes, previous: previous)
         } else {
-            // macOS resolves the saved password itself. Do not query Keychain
-            // or put credentials in the arguments of a subprocess.
+            // Without explicit consent, let macOS attempt the saved profile.
             let result = await ShellRunner.run(executable: "/usr/sbin/networksetup",
                                                arguments: ["-setairportnetwork", interface, ssid], timeout: 20)
             if result.exitCode != 0 && wifi.ssidData() != bytes {
@@ -364,6 +371,32 @@ private enum RadioJoin: Sendable {
             try await Task.sleep(nanoseconds: 250_000_000)
         }
         throw sawTarget ? HotspotFailure.verification : HotspotFailure.association
+    }
+
+    // Called only during a join, after exact profile, SSID and security checks.
+    // The secret stays in this synchronous scope. No logging or shell arguments.
+    private static func joinUsingKeychain(_ target: CWNetwork, on wifi: CWInterface,
+                                          ssid: Data, previous: Data?) throws {
+        guard target.ssidData == ssid else { throw HotspotFailure.changed }
+        try autoreleasepool {
+            var password: NSString?
+            var status = CWKeychainFindWiFiPassword(.system, ssid, &password)
+            if status == errSecItemNotFound {
+                try Task.checkCancellation()
+                status = CWKeychainFindWiFiPassword(.user, ssid, &password)
+            }
+            if status == errSecItemNotFound { throw HotspotFailure.keychainMissing }
+            guard status == errSecSuccess, let password, password.length > 0 else {
+                throw HotspotFailure.keychainDenied
+            }
+            try Task.checkCancellation()
+            guard wifi.powerOn() else { throw HotspotFailure.radio }
+            let current = wifi.ssidData()
+            if current == ssid { return }
+            guard current == previous else { throw HotspotFailure.changed }
+            do { try wifi.associate(to: target, password: password as String) }
+            catch { throw HotspotFailure.association }
+        }
     }
 
     // CoreWLAN scans are synchronous. Keep the whole check off the main actor,

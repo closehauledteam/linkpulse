@@ -76,6 +76,7 @@ public final class FailoverEngine: ObservableObject {
     enum WiFiCheck: Equatable { case pending, visible, failed(HotspotFailure) }
     @Published private(set) var wifiCheck = WiFiCheck.pending
     private var scanTask: Task<Void, Never>?
+    private var keychainFailure: HotspotFailure?
     private var nextScan = Date.distantPast
     private var lastBackupPromptAt: Date?
     @Published private var radioSession: WirelessSession?
@@ -108,6 +109,7 @@ public final class FailoverEngine: ObservableObject {
                 if radioSession?.matches(settings) == false { radioSession = nil }
             }
             if changedBackup {
+                keychainFailure = nil
                 trial = nil
                 wirelessStatus = ""
                 wirelessCooldown = .distantPast
@@ -178,7 +180,7 @@ public final class FailoverEngine: ObservableObject {
         } else {
             discovery.invalidate()
             if let until = lockUntil, until <= Date() { setMode(.auto) }
-            checkBackups()
+            checkBackups(userInitiated: false)
         }
     }
     private var unlockTask: Task<Void, Never>?
@@ -394,7 +396,11 @@ public final class FailoverEngine: ObservableObject {
         isAuthorized = switcher.refreshAuthorization()
     }
 
-    public func checkBackups() {
+    public func checkBackups(userInitiated: Bool = true) {
+        if userInitiated, keychainFailure != nil {
+            keychainFailure = nil
+            trial = nil
+        }
         refreshBackupScan(force: true)
         networkChanged = true
         Task { [weak self] in await self?.runProbeCycle(forceSpeedtest: false) }
@@ -1221,7 +1227,7 @@ extension FailoverEngine {
     }
 
     private func handleWirelessCycle(now: Date, fresh: Set<String>) -> Bool {
-        guard mode == .auto, settings.routingPolicy == .preferHome, !isSwitching,
+        guard keychainFailure == nil, mode == .auto, settings.routingPolicy == .preferHome, !isSwitching,
               !stopped, !sleeping, !settings.homeWiFiSSID.isEmpty else { return false }
         guard let active = activeChannel, active.kind == .wifi,
               fresh.contains(active.interfaceName), let name = radio.currentSSID(), name == active.ssid else {
@@ -1301,6 +1307,11 @@ extension FailoverEngine {
                 guard !Task.isCancelled else { return }
                 wirelessStatus = (error as? HotspotFailure)?.message(l10n) ?? error.localizedDescription
                 wirelessCooldown = clock().addingTimeInterval(30)
+                // Never re-trigger a declined system dialog on a timer.
+                if let failure = error as? HotspotFailure, failure == .keychainDenied || failure == .keychainMissing {
+                    keychainFailure = failure
+                    wifiCheck = .failed(failure)
+                }
                 if outbound {
                     wifiCheck = .failed((error as? HotspotFailure) ?? .verification)
                     nextScan = clock().addingTimeInterval(30)
@@ -1359,7 +1370,7 @@ extension FailoverEngine {
         let target = settings.wireless
         guard settings.wirelessReady else { throw HotspotFailure.changed }
         if target.usesSavedWiFi {
-            let actual = try await radio.joinSavedPhone(ssid: target.deviceName)
+            let actual = try await radio.joinSavedPhone(ssid: target.deviceName, useKeychain: settings.useWiFiKeychain)
             guard actual.utf8.elementsEqual(target.deviceName.utf8) else { throw HotspotFailure.verification }
             return actual
         }
@@ -1375,7 +1386,8 @@ extension FailoverEngine {
             _ = try await checkedWiFi(name)
         } catch {
             if !Task.isCancelled, radio.currentSSID() == name {
-                try await radio.joinHome(ssid: home)
+                try await radio.joinHome(ssid: home, useKeychain: settings.useWiFiKeychain &&
+                    home.utf8.elementsEqual(settings.homeWiFiSSID.utf8))
             }
             throw error
         }
@@ -1389,7 +1401,7 @@ extension FailoverEngine {
         radioSession = makeSession(phone: session.phoneSSID, home: home)
         wirelessStatus = l10n.t("Checking home Wi-Fi…", "Проверяю основную сеть…")
         do {
-            try await radio.joinHome(ssid: home)
+            try await radio.joinHome(ssid: home, useKeychain: settings.useWiFiKeychain)
             let item = try await checkedWiFi(home)
             let key = "ssid:" + home
             let policy = settings.links[key] ?? LinkPolicy()
@@ -1435,6 +1447,7 @@ extension FailoverEngine {
     }
 
     private func refreshBackupScan(force: Bool = false) {
+        if let keychainFailure { wifiCheck = .failed(keychainFailure); return }
         guard settings.wirelessReady, !stopped, !sleeping, !isSwitching,
               !canReturnHome, activeChannel?.ssid != settings.wireless.deviceName,
               scanTask == nil, force || clock() >= nextScan else { return }
