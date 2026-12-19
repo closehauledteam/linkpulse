@@ -1,6 +1,6 @@
-# LinkPulse 1.2.5 · Wi-Fi and USB failover for macOS
+# LinkPulse 1.2.6 · Wi-Fi and USB failover for macOS
 
-This fork of [LinkPulse](https://github.com/KaKyHaC/linkpulse) monitors a primary Wi-Fi network. When download or upload speed drops below the threshold twice in a row, it tries the configured backups in order. The list can contain any combination of saved Wi-Fi networks, nearby iPhone hotspots and network devices. Two networks sharing one internet provider cannot protect against the same upstream outage.
+This fork of [LinkPulse](https://github.com/KaKyHaC/linkpulse) monitors a primary Wi-Fi network. It tries backups in order when download or upload speed stays below the threshold for the selected number of tests. The list can contain any combination of saved Wi-Fi networks, nearby iPhone hotspots and network devices. Two networks sharing one internet provider cannot protect against the same upstream outage.
 
 | Active connection | No usable backup | Settings |
 |---|---|---|
@@ -14,11 +14,32 @@ These previews use simulated measurements. See the [English dashboard](docs/scre
 2. Connect to the primary Wi-Fi, allow Location access to identify its name, then click **Use current Wi-Fi**. Check the exact name before continuing. Keep **Prefer primary Wi-Fi** under Advanced.
 3. Under **Backups**, click **+** and add the devices and Wi-Fi networks to use. Move entries up or down with the arrows. The top available entry wins. Remove an entry with the minus button. An empty list turns off backup selection for the named primary. The previous selection migrates on upgrade without adding new networks.
 4. In **Switch on low speed**, adjust the lower and return limits in Mbps. Click **Apply** after editing. Set a lower limit to zero to ignore that direction.
-5. Turn on **Automatic switching** on the dashboard. Turn it off for monitoring only. This choice survives a restart. **More → Lock connection** also blocks manual switches. Settings are available in English and Russian.
+5. Set the intervals and number of failed checks in **Checks & switching**. Changes are saved automatically.
+6. Turn on **Automatic switching** on the dashboard. Turn it off for monitoring only. This choice survives a restart. **More → Lock connection** also blocks manual switches. Settings are available in English and Russian.
 
-An orange triangle and the current connection name appear in the menu bar when no configured backup is usable, even in the minimal layout. Red indicates an outage. Open the dashboard for the reason. A visible Wi-Fi name only confirms radio coverage. A failed association or internet check stays flagged until a verified join or a configuration change. LinkPulse sends one reminder per incident if the primary connection fails and no backup works.
+An orange triangle marks an unavailable backup. The menu bar shows the current connection name alongside the warning when space permits. Red indicates an outage. Open the dashboard for the reason. A visible Wi-Fi name only confirms radio coverage. A failed association or internet check stays flagged until a verified join or a configuration change. LinkPulse sends one reminder per incident if the primary connection fails and no backup works.
 
-Two consecutive checks with a missing route can also trigger a switch. If the SSID disappears, LinkPulse requires a recent observation of the configured network, Wi-Fi name access and no other active route. Selecting a different Wi-Fi yourself cancels an automatic return. If USB loses internet twice, a verified working primary network can restore service even below the usual return speed. If a backup is missing, a route change fails or the new Wi-Fi has no internet, LinkPulse tries the next entry. A failed transfer to a device temporarily blocks that device alone. No automatic attempt uses an unlisted network. If the active backup loses internet, another listed backup can take over. When the primary passes the recovery checks it takes priority over all backups.
+### Checks & switching
+
+| Setting | Default | Options |
+|---|---|---|
+| Check connection | 5 s | 3, 5, 10 or 15 s |
+| Test speed | 30 s | 15 or 30 s, 1, 2 or 5 min, or manual only |
+| Switch to backup | 2 failures | 1–5 consecutive failed checks of the same kind |
+| Pause between switches | 45 s | 15, 30 or 45 s, 1, 2, 5 or 10 min |
+| Recheck primary Wi-Fi while on backup Wi-Fi | 5 min | 1–60 min |
+
+Health checks, missing routes and low transfer measurements are counted separately. A healthy sample interrupts its own failure streak. Confirmations run sooner than routine checks. A low transfer on the primary becomes eligible for confirmation after 10 seconds, on the next health cycle. Transfers can take longer and scheduled tests respect traffic limits. When leaving after one bad check, LinkPulse checks the other devices on every cycle to avoid using stale results.
+
+The pause applies to normal automatic changes, including returns, and retries of a failed destination. A different working backup can still be tried immediately. An outage uses a 15-second guard. Manual actions do not wait for the pause. With separate adapters the primary can be checked in parallel. With a single Wi-Fi radio a recheck interrupts the backup briefly, so it waits for both the recheck interval and the pause to expire.
+
+### Menu bar
+
+If the label would overlap the camera cutout or macOS hides the item, LinkPulse first reduces it to a square icon. Hover for the connection name, speeds and backup status. When even that icon stays hidden, a small clickable button can appear below the menu bar. It disappears when the native icon returns. Disable the extra button under **Advanced**. Reopening LinkPulse from Spotlight or Applications also opens the dashboard. macOS controls the space available for native status items.
+
+### Switching and recovery
+
+A missing route can also trigger a switch after the selected number of failed checks. If the SSID disappears, LinkPulse requires a recent observation of the configured network, Wi-Fi name access and no other active route. Selecting a different Wi-Fi yourself cancels an automatic return. If USB loses internet for the configured number of checks, a verified working primary network can restore service even below the usual return speed. If a backup is missing, a route change fails or the new Wi-Fi has no internet, LinkPulse tries the next entry. A failed transfer to a device temporarily blocks that device alone. No automatic attempt uses an unlisted network. If the active backup loses internet, another listed backup can take over. When the primary passes the recovery checks it takes priority over all backups.
 
 | Trigger | Initial values |
 |---|---|
@@ -28,7 +49,7 @@ Two consecutive checks with a missing route can also trigger a switch. If the SS
 | Schedule | Every 30 s, with a shorter confirmation interval after an initial low result |
 | Connection failure | Two bad health checks with independent handling of outages and severe packet loss |
 
-**USB** offers simultaneous monitoring. Turn on Personal Hotspot, plug in the iPhone, trust your Mac and turn off *Disable unless needed* for iPhone USB. This route uses the original LinkPulse account-wide administrator rule explained below. It is not installed during the build. With thresholds enabled and home selected, scheduled mobile tests are off by default. You can enable them and set a daily test budget for that link. Health probes verify that the backup can reach the internet.
+**USB** offers simultaneous monitoring. Turn on Personal Hotspot, plug in the iPhone, trust your Mac and turn off *Disable unless needed* for iPhone USB. LinkPulse reads the complete service order from SystemConfiguration and matches a unique enabled service to the probed interface. It keeps disabled services in the order without enabling them. This route uses the original LinkPulse account-wide administrator rule explained below. It is not installed during the build. With thresholds enabled and home selected, scheduled mobile tests are off by default. You can enable them and set a daily test budget for that link. Health probes verify that the backup can reach the internet.
 
 **Saved Wi-Fi** accepts the exact name of a WPA2 or WPA3 Personal network, including a phone hotspot. Join it once in macOS, save it and return to your main Wi-Fi. LinkPulse first relies on the saved macOS profile unless you opt into Keychain access. It checks visibility about once a minute and when you click **Check**. Visibility alone does not establish internet access. The **ⓘ** button on a saved Wi-Fi entry opens its options. **Test switch** connects to the selected network, checks HTTPS, then tries to reconnect to the primary network. This test can interrupt calls and use mobile data. If it fails, LinkPulse distinguishes joining Wi-Fi, obtaining an IPv4 route and reaching the internet. A slow DHCP response leaves all three HTTPS attempts available. If macOS cannot join, first reconnect from the Mac Wi-Fi menu and check the saved password.
 
@@ -56,11 +77,11 @@ Changing networks can change your public IP. Calls, SSH sessions and VPNs may re
 
 | Policy | Behaviour |
 |---|---|
-| Prefer home Wi-Fi (default) | Keep a qualifying home connection. Return after three fresh qualifying checks. When automatic speed checks are enabled, priority return requires a fresh result of at least 3 Mbps. |
+| Prefer home Wi-Fi (default) | Keep a qualifying home connection. With speed thresholds enabled, use the recovery limits above. Without thresholds, return after three fresh healthy checks and the configured pause. Scheduled speed tests then require at least 3 Mbps. |
 | Best quality | Compare all eligible connections without giving a home network special treatment. |
 | Failover only | Switch automatically only after a confirmed problem. Use Select to return manually. |
 
-Emergency switching requires two bad checks and a fresh HTTPS-confirmed alternative. The second check polls all connections. Emergency changes have a 15-second cooldown. Quality upgrades require current speed results on both links and four fresh superior health checks and respect a separate cooldown (45 seconds by default). When several emergency backups qualify, higher priority wins, then higher score.
+Emergency switching requires the selected number of failed checks and a fresh HTTPS-confirmed alternative. Confirmation checks poll all available connections. Emergency changes have a 15-second cooldown. Quality upgrades require current speed results on both links and four fresh superior health checks and respect a separate cooldown (45 seconds by default). When several emergency backups qualify, higher priority wins, then higher score.
 
 - **Check** refreshes backup availability. **Measure** runs a speed test on the current connection. **More → Test all connections** tests every channel.
 - **Charts and history** shows the individual connections, their metrics and recent switches. LinkPulse checks the resulting default IPv4 interface before recording a confirmed switch.

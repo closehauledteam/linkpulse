@@ -324,6 +324,32 @@ public final class NetworkDiscovery {
         return .other
     }
 
+    // Read a fresh, complete snapshot before changing the service order. Text
+    // output can omit adapters and its display names may differ from the
+    // configured names. Keep the existing discovery names for saved link keys.
+    static func systemServiceOrder() -> [NetworkServiceEntry]? {
+        guard let preferences = SCPreferencesCreate(nil, "LinkPulse.routes" as CFString, nil),
+              let current = SCNetworkSetCopyCurrent(preferences),
+              let order = SCNetworkSetGetServiceOrder(current) as? [String],
+              let services = SCNetworkSetCopyServices(current) as? [SCNetworkService],
+              !order.isEmpty, order.count == services.count, Set(order).count == order.count else {
+            return nil
+        }
+        var result: [NetworkServiceEntry] = []
+        for (index, id) in order.enumerated() {
+            guard let service = services.first(where: { SCNetworkServiceGetServiceID($0) as String? == id }),
+                  let name = SCNetworkServiceGetName(service) as String?, !name.isEmpty else { return nil }
+            // A VPN or disabled service may have no BSD device. It still has
+            // a position to preserve in both the new order and the journal.
+            let interface = SCNetworkServiceGetInterface(service)
+            let device = interface.flatMap { SCNetworkInterfaceGetBSDName($0) as String? }
+            let port = interface.flatMap { SCNetworkInterfaceGetLocalizedDisplayName($0) as String? }
+            result.append(NetworkServiceEntry(index: index + 1, name: name, hardwarePort: port ?? "",
+                                              device: device ?? "", isEnabled: SCNetworkServiceGetEnabled(service)))
+        }
+        return result
+    }
+
     public static func parseNetworkServiceOrder(_ output: String) -> [NetworkServiceEntry] {
         var results: [NetworkServiceEntry] = []
         let lines = output.components(separatedBy: .newlines)

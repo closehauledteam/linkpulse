@@ -140,7 +140,11 @@ struct ScreenshotRenderer {
         wifiChannel.speedHistory = [ChartPoint(timestamp: now, value: 48.2)]
         let engine = FailoverEngine(demoChannels: [wifiChannel], settings: demoSettings, demoWiFiVisible: true)
         renderTab(.dashboard, engine: engine, to: "\(outDir)/dashboard.png")
-        renderTab(.settings, engine: engine, to: "\(outDir)/settings.png")
+        var settingsPreview = demoSettings
+        settingsPreview.pingIntervalSec = AppSettings.default.pingIntervalSec
+        let settingsHeight: CGFloat = 778
+        renderTab(.settings, engine: FailoverEngine(demoChannels: [wifiChannel], settings: settingsPreview, demoWiFiVisible: true),
+                  to: "\(outDir)/settings.png", height: settingsHeight)
         renderTab(.guide, engine: engine, to: "\(outDir)/guide.png")
         var localized = demoSettings
         localized.language = .ru
@@ -148,7 +152,9 @@ struct ScreenshotRenderer {
         let warning = FailoverEngine(demoChannels: [wifiChannel], settings: localized, demoWiFiVisible: false)
         let usb = FailoverEngine(demoChannels: [wifiChannel, iphoneChannel], settings: localized, demoWiFiVisible: true)
         renderTab(.dashboard, engine: ruEngine, to: "\(outDir)/dashboard-ru.png", light: true)
-        renderTab(.settings, engine: ruEngine, to: "\(outDir)/settings-ru.png", light: true)
+        settingsPreview.language = .ru
+        renderTab(.settings, engine: FailoverEngine(demoChannels: [wifiChannel], settings: settingsPreview, demoWiFiVisible: true),
+                  to: "\(outDir)/settings-ru.png", light: true, height: settingsHeight)
         renderTab(.dashboard, engine: warning, to: "\(outDir)/warning-ru.png")
         renderTab(.dashboard, engine: usb, to: "\(outDir)/usb-ru.png")
         renderTab(.settings, engine: warning, to: "\(outDir)/warning-settings-ru.png")
@@ -191,12 +197,19 @@ struct ScreenshotRenderer {
     }
 
     @MainActor
-    static func renderTab(_ tab: PopoverTab, engine: FailoverEngine, to path: String, light: Bool = false) {
-        let size = PopoverView.panelSize
+    static func renderTab(_ tab: PopoverTab, engine: FailoverEngine, to path: String, light: Bool = false,
+                          height: CGFloat? = nil) {
+        var size = PopoverView.panelSize
+        if let height { size.height = height }
         let root = ZStack {
             RoundedRectangle(cornerRadius: 21, style: .continuous)
                 .fill(light ? Color(red: 0.92, green: 0.93, blue: 0.95) : Color(red: 0.115, green: 0.125, blue: 0.145))
-            PopoverView(engine: engine, initialTab: tab, onQuitAndRestore: {})
+            // Show the whole settings scroll view at its actual width in documentation.
+            if tab == .settings, height != nil {
+                SettingsView(engine: engine, onBack: {})
+            } else {
+                PopoverView(engine: engine, initialTab: tab, onQuitAndRestore: {})
+            }
         }
         .frame(width: size.width, height: size.height)
         .overlay(

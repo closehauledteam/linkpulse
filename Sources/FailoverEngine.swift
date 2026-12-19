@@ -80,7 +80,7 @@ public final class FailoverEngine: ObservableObject {
     @Published private var joinFailures: [String: HotspotFailure] = [:]
     private var scanTask: Task<Void, Never>?
     private var blockedKeychains: [String: HotspotFailure] = [:]
-    private var retryAfter: [String: Date] = [:]
+    private var failedAt: [String: Date] = [:]
     private var simulatedLocationAccess = false
     private var failingConnection: UUID?
     private var wifiCheckKey: String? { settings.wifiBackups.first.map { BackupTarget.wifi($0).id } }
@@ -106,13 +106,19 @@ public final class FailoverEngine: ObservableObject {
     @Published public private(set) var lastError: String?
     @Published public var settings: AppSettings {
         didSet {
-            if oldValue.routingPolicy != settings.routingPolicy || oldValue.homeWiFiSSID != settings.homeWiFiSSID ||
+            let checksChanged = oldValue.failoverChecks != settings.failoverChecks
+            if oldValue.retryMinutes != settings.retryMinutes, var session = radioSession {
+                // Keep elapsed time in the current wireless session.
+                session.nextCheck.addTimeInterval(Double(settings.retryMinutes - oldValue.retryMinutes) * 60)
+                radioSession = session
+            }
+            if checksChanged || oldValue.routingPolicy != settings.routingPolicy || oldValue.homeWiFiSSID != settings.homeWiFiSSID ||
                 oldValue.links != settings.links || oldValue.manualHomeInterfaces != settings.manualHomeInterfaces {
                 resetStreaks()
             }
             let changedBackup = oldValue.backups != settings.backups || oldValue.homeWiFiSSID != settings.homeWiFiSSID ||
                 oldValue.routingPolicy != settings.routingPolicy
-            if changedBackup || oldValue.limits != settings.limits ||
+            if changedBackup || checksChanged || oldValue.limits != settings.limits ||
                 oldValue.speedtestIntervalSec != settings.speedtestIntervalSec || oldValue.links != settings.links {
                 resetEvidence()
                 wirelessTask?.cancel()
@@ -124,7 +130,7 @@ public final class FailoverEngine: ObservableObject {
                 joinFailures = joinFailures.filter { sameHome && retained.contains($0.key) }
                 blockedKeychains = blockedKeychains.filter { sameHome && retained.contains($0.key) }
                 settingsStore.deniedWiFiTargets.formIntersection(blockedKeychains.keys)
-                retryAfter.removeAll()
+                failedAt.removeAll()
                 trial = nil
                 wirelessStatus = ""
                 wirelessCooldown = .distantPast
@@ -136,8 +142,8 @@ public final class FailoverEngine: ObservableObject {
                 else { hotspot.stop() }
             }
             if oldValue.saveHistory && !settings.saveHistory { clearHistory() }
-            if oldValue.speedtestIntervalSec != settings.speedtestIntervalSec {
-                speedStates = [:]
+            if oldValue.speedtestIntervalSec != settings.speedtestIntervalSec || checksChanged {
+                rescheduleSpeedTests()
             }
             settingsStore.saveSettings(settings)
             applySettingsToChannels()
@@ -332,7 +338,9 @@ public final class FailoverEngine: ObservableObject {
             while !Task.isCancelled {
                 let start = Date()
                 await self.runProbeCycle(forceSpeedtest: false)
-                let interval = self.emergencyBadStreak == 1 && self.isAuthorized ? 1 : max(2, self.settings.pingIntervalSec)
+                let streak = max(self.emergencyBadStreak, self.activeBadChecks, self.missingRouteChecks)
+                let confirming = streak > 0 && streak < self.settings.failoverChecks
+                let interval = confirming ? 1 : max(2, self.settings.pingIntervalSec)
                 let remaining = min(60, max(0.25, Double(interval) - Date().timeIntervalSince(start)))
                 try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
             }
@@ -441,7 +449,7 @@ public final class FailoverEngine: ObservableObject {
 
     public func checkBackups(userInitiated: Bool = true) {
         if userInitiated {
-            retryAfter.removeAll()
+            failedAt.removeAll()
             if !blockedKeychains.isEmpty {
                 settingsStore.deniedWiFiTargets = []
                 blockedKeychains.removeAll()
@@ -560,7 +568,8 @@ public final class FailoverEngine: ObservableObject {
 
         let basePingInterval = TimeInterval(max(2, settings.pingIntervalSec))
         let healthTargets = discovered.filter { item in
-            if refreshAll || missingRouteChecks > 0 || emergencyBadStreak > 0 || activeBadChecks > 0 || item.isPrimaryDefaultRoute ||
+            if refreshAll || settings.failoverChecks == 1 || missingRouteChecks > 0 ||
+                emergencyBadStreak > 0 || activeBadChecks > 0 || item.isPrimaryDefaultRoute ||
                 currentActive?.transferEvidence.confirms(.low, at: now, settings: settings) == true ||
                 (settings.thresholdPolicy && isHomeInterface(item: item)) { return true }
             if let prior = previousByIface[item.interfaceName], let retry = speedStates[prior.historyID],
@@ -768,10 +777,32 @@ public final class FailoverEngine: ObservableObject {
         return last.map { now.timeIntervalSince($0) >= Double(interval) } ?? true
     }
 
+    private func rescheduleSpeedTests() {
+        var states = speedStates
+        for ch in channels {
+            guard var state = states[ch.historyID], state.phase != .running else { continue }
+            let interval = testInterval(ch, multiplier: lastBackupMultiplier)
+            if interval == 0 || !linkPolicy(for: ch).automaticTests {
+                state.next = nil
+                state.phase = .manual
+            } else if let last = state.lastAttempt {
+                state.next = last.addingTimeInterval(Double(interval))
+                state.phase = .scheduled
+            } else {
+                states.removeValue(forKey: ch.historyID)
+                continue
+            }
+            states[ch.historyID] = state
+        }
+        speedStates = states
+    }
+
     private func testInterval(_ ch: NetworkChannel, multiplier: Int) -> Int {
         let interval = settings.speedtestIntervalSec * (ch.isActive || ch.limitedHome(settings) ? 1 : multiplier)
-        if interval > 0 && ch.limitedHome(settings) && ch.transferEvidence.count == 1 &&
-            ((ch.isActive && ch.transferEvidence.result == .low) || (!ch.isActive && ch.transferEvidence.result == .recovered)) {
+        let evidence = ch.transferEvidence
+        if interval > 0 && settings.thresholdPolicy && evidence.count > 0 &&
+            evidence.count < evidence.result.requiredChecks(settings) &&
+            ((ch.isActive && evidence.result == .low) || (!ch.isActive && ch.limitedHome(settings) && evidence.result == .recovered)) {
             return min(10, interval)
         }
         return interval
@@ -919,7 +950,7 @@ public final class FailoverEngine: ObservableObject {
             discovery.invalidate()
             lastSwitchAt = clock()
             lastManagedDevice = !isManual && settings.matchesBackupDevice(toChannel) ? toChannel.interfaceName : nil
-            retryAfter.removeValue(forKey: toChannel.interfaceName)
+            failedAt.removeValue(forKey: toChannel.interfaceName)
             channels = channels.map { item in
                 var updated = item
                 updated.isActive = item.interfaceName == toChannel.interfaceName
@@ -954,7 +985,7 @@ public final class FailoverEngine: ObservableObject {
         case .failed(let msg):
             Diagnostics.shared.log("route failed")
             discovery.invalidate()
-            retryAfter[toChannel.interfaceName] = clock().addingTimeInterval(15)
+            failedAt[toChannel.interfaceName] = clock()
             lastError = msg
         }
     }
@@ -1069,7 +1100,7 @@ public final class FailoverEngine: ObservableObject {
             if input.freshlyProbedInterfaces.contains(home.interfaceName) {
                 if stableHome(home) {
                     nextHomeStreak += 1
-                    if nextHomeStreak >= 3 {
+                    if nextHomeStreak >= 3 && !cooling {
                         let l = L10n(lang: input.settings.language)
                         return FailoverDecisionOutput(
                             targetInterface: home.interfaceName,
@@ -1098,7 +1129,7 @@ public final class FailoverEngine: ObservableObject {
         if input.freshlyProbedInterfaces.contains(active.interfaceName) {
             if isActiveEmergency {
                 nextEmergencyStreak += 1
-                if nextEmergencyStreak >= 2 && !inEmergencyCooldown {
+                if nextEmergencyStreak >= input.settings.failoverChecks && !inEmergencyCooldown {
                     if let bestBackup = backups
                         .filter({ candidate in
                             input.freshlyProbedInterfaces.contains(candidate.interfaceName) &&
@@ -1274,7 +1305,7 @@ extension FailoverEngine {
         let recentlyDisconnected = name == nil && !channels.contains(where: { $0.kind == .wifi }) &&
             (injectedRadio != nil || isWiFiLocationAuthorized) && (0...90).contains(age)
         if name?.utf8.elementsEqual(expected.utf8) == true || recentlyDisconnected {
-            missingRouteChecks = min(2, missingRouteChecks + 1)
+            missingRouteChecks = min(settings.failoverChecks, missingRouteChecks + 1)
         } else {
             missingRouteChecks = 0
             lastManagedWiFiAt = nil
@@ -1312,9 +1343,19 @@ extension FailoverEngine {
         }
     }
 
+    // A failed attempt delays only that destination. Re-evaluate the pause
+    // on every cycle so editing it or losing the active link takes effect now.
+    private func canRetry(_ key: String, now: Date) -> Bool {
+        guard let failure = failedAt[key] else { return true }
+        let outage = missingRouteChecks >= settings.failoverChecks || activeBadChecks >= settings.failoverChecks ||
+            activeChannel.map { !$0.httpOK || $0.status == .offline || $0.effectiveLoss >= settings.emergencyLossThresholdPct } == true
+        let pause = outage ? 15 : max(15, settings.antiFlapCooldownSec)
+        return now.timeIntervalSince(failure) >= pause
+    }
+
     private func canRoute(_ channel: NetworkChannel, now: Date) -> Bool {
         (isAuthorized || testRoute != nil) && channel.isSwitchable &&
-        now >= (retryAfter[channel.interfaceName] ?? .distantPast) &&
+        canRetry(channel.interfaceName, now: now) &&
         settings.links[channel.policyKey]?.allowAutomatic != false
     }
 
@@ -1360,7 +1401,7 @@ extension FailoverEngine {
                 guard config.configured(home: settings.homeWiFiSSID),
                       settings.links["ssid:" + config.deviceName]?.allowAutomatic != false,
                       blockedKeychains[target.id] == nil,
-                      now >= (retryAfter[target.id] ?? .distantPast) else { continue }
+                      canRetry(target.id, now: now) else { continue }
                 if let associated = channels.first(where: target.matches) {
                     if !associated.isActive && fresh.contains(associated.interfaceName) &&
                         canRoute(associated, now: now) && associated.usableBackup(at: now, settings: settings) &&
@@ -1387,7 +1428,7 @@ extension FailoverEngine {
     private func manageConnections(_ decision: FailoverDecisionOutput, now: Date, fresh: Set<String>) async -> Bool {
         guard mode == .auto, !isSwitching, !stopped, !sleeping, !networkChanged else { return false }
         let active = activeChannel
-        let lost = missingRouteChecks >= 2
+        let lost = missingRouteChecks >= settings.failoverChecks
         let home = channels.first(where: { $0.isHomeWiFi && fresh.contains($0.interfaceName) })
         if failingConnection != active?.connectionID {
             activeBadChecks = 0
@@ -1407,11 +1448,11 @@ extension FailoverEngine {
                 return false
             }
             let bad = !active.httpOK || active.effectiveLoss >= settings.emergencyLossThresholdPct || active.status == .offline
-            activeBadChecks = bad ? min(activeBadChecks + 1, 2) : 0
+            activeBadChecks = bad ? min(activeBadChecks + 1, settings.failoverChecks) : 0
         } else if !lost { return false }
 
         let age = now.timeIntervalSince(lastSwitchAt ?? .distantPast)
-        let emergency = lost || activeBadChecks >= 2
+        let emergency = lost || activeBadChecks >= settings.failoverChecks
         let slow = active.map { ch in
             settings.thresholdPolicy && settings.links[ch.policyKey]?.automaticTests != false &&
             ch.transferEvidence.confirms(.low, at: now, settings: settings)
@@ -1448,7 +1489,7 @@ extension FailoverEngine {
                     }
                     return true
                 }
-                if session.mayReturn(settings, ssid: active.ssid, now: now, mode: mode) {
+                if age >= settings.antiFlapCooldownSec, session.mayReturn(settings, ssid: active.ssid, now: now, mode: mode) {
                     launchRadio { try await self.checkHome(session, manual: false) }
                     return true
                 }
@@ -1659,7 +1700,7 @@ extension FailoverEngine {
         let priorName = previous?.phoneSSID ?? home
         let from = activeChannel?.connectionName ?? priorName
         guard current?.utf8.elementsEqual(priorName.utf8) == true ||
-                (current == nil && ((disconnected && missingRouteChecks >= 2 && activeChannel == nil) ||
+                (current == nil && ((disconnected && missingRouteChecks >= settings.failoverChecks && activeChannel == nil) ||
                 activeChannel.map(settings.matchesBackupDevice) == true)) else {
             throw HotspotFailure.changed
         }
@@ -1680,7 +1721,7 @@ extension FailoverEngine {
         }
         let key = BackupTarget.wifi(config).id
         joinFailures.removeValue(forKey: key)
-        retryAfter.removeValue(forKey: key)
+        failedAt.removeValue(forKey: key)
         wifiChecks[key] = .visible
         radioSession = makeSession(phone: name, config: config)
         recordWirelessSwitch(from: from, to: name, reason: reason)
@@ -1689,7 +1730,7 @@ extension FailoverEngine {
     private func checkHome(_ session: WirelessSession, manual: Bool, backupDown: Bool = false) async throws {
         let current = radio.currentSSID()
         guard let config = session.configuration(in: settings), current?.utf8.elementsEqual(session.phoneSSID.utf8) == true ||
-                (backupDown && current == nil && missingRouteChecks >= 2 && activeChannel == nil) else {
+                (backupDown && current == nil && missingRouteChecks >= settings.failoverChecks && activeChannel == nil) else {
             throw HotspotFailure.changed
         }
         let home = session.home
@@ -1748,7 +1789,7 @@ extension FailoverEngine {
         default: break
         }
         wifiChecks[key] = .failed(reason)
-        retryAfter[key] = clock().addingTimeInterval(30)
+        failedAt[key] = clock()
         nextScan = clock().addingTimeInterval(30)
     }
 
@@ -1849,7 +1890,7 @@ extension FailoverEngine {
                 return missing(l.t("Join failed", "Ошибка подключения"), error.message(l))
             }
             if !config.usesSavedWiFi {
-                if case .failed(let reason) = wifiChecks[key], clock() < (retryAfter[key] ?? .distantPast) {
+                if case .failed(let reason) = wifiChecks[key], !canRetry(key, now: clock()) {
                     return missing(unavailable, reason.message(l))
                 }
                 return radio.devices.contains(where: { $0.id == config.deviceID })

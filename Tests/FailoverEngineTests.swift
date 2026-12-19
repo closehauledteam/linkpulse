@@ -64,6 +64,7 @@ func runAllTests() async {
     testUploadProbes()
     await runHotspotAdapterTests()
     await testWirelessFlow()
+    await testFullServiceOrder()
 
 
 // 1. Test parseNetworkServiceOrder
@@ -219,7 +220,15 @@ let fb = FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(
     now: now,
     settings: originalSettings
 ))
-expect(fb.targetInterface == "en0" && fb.isHomeFailback, "home Wi-Fi failback triggers on 3rd healthy cycle")
+expect(fb.targetInterface == nil && fb.nextHomeHealthyStreak == 3,
+       "a healthy primary waits for the configured pause even without speed thresholds")
+let resumed = FailoverEngine.evaluateFailoverDecision(.init(
+    mode: .auto, channels: [wifiRecovered, iphoneActive], activeInterface: "en5",
+    emergencyBadStreak: 0, betterCandidateStreak: [:], homeHealthyStreak: fb.nextHomeHealthyStreak,
+    lastSwitchAt: now.addingTimeInterval(-originalSettings.antiFlapCooldownSec),
+    now: now, settings: originalSettings))
+expect(resumed.targetInterface == "en0" && resumed.isHomeFailback,
+       "a healthy home connection wins when the configured pause expires")
 
 // 9. Test Emergency anti-ping-pong cooldown (15s) & refusing equally broken backup
 let emCooldownBlocked = FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(
@@ -486,7 +495,7 @@ let routes = RouteSwitcher(settingsStore: store) { executable, args, _ in
         gateway = gw
         underlying = gw == "192.168.1.1" ? "en0" : "feth0"
     } else if executable == "/usr/sbin/networksetup" {
-        out = order.enumerated().map { "(\($0.offset + 1)) \($0.element)\n(Hardware Port: \($0.element), Device: en\($0.offset))" }.joined(separator: "\n")
+        out = order.enumerated().map { "(\($0.offset + 1)) \($0.element)\n(Hardware Port: \($0.element), Device: \($0.element == "Wi-Fi" ? "en0" : "en5"))" }.joined(separator: "\n")
     } else if args.contains("-ordernetworkservices") && !args.contains("-l") {
         writes += 1
         if failWrite { code = 1 } else { order = Array(args.dropFirst(3)) }
@@ -516,7 +525,7 @@ let confirmed = await routes.switchTo(channel: iphoneGood)
 expect(switched(confirmed) && underlying == "en5" && store.loadOriginalServiceOrder()?.first == "Wi-Fi", "confirmed switch saves original order")
 let restarted = RouteSwitcher(settingsStore: store, run: { executable, args, timeout in
     if executable == "/usr/sbin/networksetup" {
-        let text = order.enumerated().map { "(\($0.offset + 1)) \($0.element)\n(Hardware Port: \($0.element), Device: en\($0.offset))" }.joined(separator: "\n")
+        let text = order.enumerated().map { "(\($0.offset + 1)) \($0.element)\n(Hardware Port: \($0.element), Device: \($0.element == "Wi-Fi" ? "en0" : "en5"))" }.joined(separator: "\n")
         return CommandResult(exitCode: 0, stdout: text, stderr: "", timedOut: false)
     }
     if !args.contains("-l") { order = Array(args.dropFirst(3)); underlying = "en0" }
@@ -614,6 +623,49 @@ if failures > 0 {
     exit(1)
 }
 print("ALL TESTS PASSED!")
+}
+
+private func testFullServiceOrder() async {
+    let suite = "LinkPulse.ServiceOrder.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = SettingsStore(defaults: defaults)
+    func entry(_ name: String, _ id: String, enabled: Bool = true) -> NetworkServiceEntry {
+        .init(index: 1, name: name, hardwarePort: name, device: id, isEnabled: enabled)
+    }
+    let initial = [entry("Adapter", "en3"), entry("Wi-Fi", "en0"), entry("iPhone USB", "en6"),
+                   entry("Inactive VPN", "", enabled: false), entry("VPN", "")]
+    var services = initial
+    var writes: [[String]] = []
+    let route = RouteSwitcher(settingsStore: store, services: { services }, run: { executable, args, _ in
+        var text = ""
+        if executable == "/usr/sbin/netstat" {
+            text = "default 192.0.2.1 UGScg " + (services.first?.device == "en6" ? "en6" : "en0")
+        } else if args.contains("-ordernetworkservices") && !args.contains("-l") {
+            let names = Array(args.dropFirst(3))
+            writes.append(names)
+            services = names.compactMap { name in services.first(where: { $0.name == name }) }
+        }
+        return CommandResult(exitCode: 0, stdout: text, stderr: "", timedOut: false)
+    })
+    let phone = makeChannel(iface: "en6", service: "iPhone USB USB", kind: .iphoneUSB, isActive: false)
+    let switched = await route.switchTo(channel: phone)
+    if case .success = switched {
+        expect(writes == [["iPhone USB", "Adapter", "Wi-Fi", "Inactive VPN", "VPN"]] &&
+               services[3].isEnabled == false,
+               "Use the BSD device's service name while retaining unrelated and disabled services")
+    } else {
+        expect(false, "A unique interface resolves a localized display name")
+    }
+    expect(route.restoreOriginalOrderSync() && services == initial, "Restore the complete original service order")
+    services.append(entry("Second address", "en6"))
+    let count = writes.count
+    let ambiguous = await route.switchTo(channel: phone)
+    if case .failed = ambiguous {
+        expect(writes.count == count, "Do not change ambiguous service orders")
+    } else {
+        expect(false, "Two eligible services on one BSD device must not be guessed")
+    }
 }
 
 private actor SimulatedProber: ChannelProbing {

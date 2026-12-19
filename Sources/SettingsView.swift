@@ -282,13 +282,6 @@ public struct SettingsView: View {
                 .disabled(engine.isSwitching)
                 .controlSize(.small)
             }
-            if !engine.settings.wifiBackups.isEmpty {
-                Stepper(l.t("Recheck primary Wi-Fi every \(engine.settings.retryMinutes) min",
-                            "Проверять основную сеть каждые \(engine.settings.retryMinutes) мин"),
-                        value: $engine.settings.retryMinutes, in: 1...60)
-                hint(l.t("Rechecks briefly disconnect backup Wi-Fi.",
-                         "При проверке связь по запасной сети ненадолго прервётся."))
-            }
             // Test payload size
             VStack(alignment: .leading, spacing: 5) {
                 Text(l.t("Download test size", "Объём скачивания за тест"))
@@ -321,8 +314,11 @@ public struct SettingsView: View {
                 Text(l.t("Connection", "Подключение")).tag(MenuMetric.connection)
                 Text(l.t("Icon only", "Только значок")).tag(MenuMetric.minimal)
             }.controlSize(.small)
-            hint(l.t("If the backup is unavailable, the menu bar always shows the current connection.",
-                     "Если резерв недоступен, в строке меню всегда видно название текущего подключения."))
+            hint(l.t("When space runs out, only the icon remains. Hover for the network name and speeds.",
+                     "Когда места мало, остаётся значок. Наведи на него курсор, чтобы увидеть сеть и скорость."))
+            Toggle(l.t("Show a button below a full menu bar", "Показывать кнопку, если значок не помещается"),
+                   isOn: $engine.settings.showOverflowButton)
+                .font(.system(size: 11.5))
             if engine.settings.menuMetric != .minimal && engine.settings.menuMetric != .connection {
                 Toggle(l.t("Hide connection name", "Скрыть название сети"), isOn: $engine.settings.compactMenuBar)
                     .font(.system(size: 11.5))
@@ -358,23 +354,6 @@ public struct SettingsView: View {
             Text(l.advancedHeader)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundColor(.secondary)
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(l.primaryCheckIntervalLabel)
-                    .font(.system(size: 12, weight: .semibold))
-
-                Picker("", selection: Binding(
-                    get: { engine.settings.pingIntervalSec },
-                    set: { engine.settings.pingIntervalSec = $0 }
-                )) {
-                    Text(l.secFull(3)).tag(3)
-                    Text(l.secFull(5)).tag(5)
-                    Text(l.secFull(10)).tag(10)
-                    Text(l.secFull(15)).tag(15)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-            }
 
             VStack(alignment: .leading, spacing: 3) {
                 Toggle(l.adaptiveBackupLabel, isOn: Binding(
@@ -453,23 +432,6 @@ public struct SettingsView: View {
                     in: 10...50,
                     step: 5
                 )
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(l.cooldownLabel)
-                    .font(.system(size: 12, weight: .semibold))
-
-                Picker("", selection: Binding(
-                    get: { Int(engine.settings.antiFlapCooldownSec) },
-                    set: { engine.settings.antiFlapCooldownSec = TimeInterval($0) }
-                )) {
-                    Text(l.secShort(15)).tag(15)
-                    Text(l.secShort(30)).tag(30)
-                    Text(l.secShort(45)).tag(45)
-                    Text(l.secShort(60)).tag(60)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
             }
 
             Button(l.resetDefaultsButton) {

@@ -20,6 +20,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var statusItem: NSStatusItem?
+    private var statusLayout = StatusItemLayout()
+    private var statusMonitor: Timer?
+    private var overflowPanel: NSPanel?
+    private var overflowButton: NSButton?
+    private var lastStatusEdge: CGFloat?
+    private var lastScreenFrame: NSRect?
+    private var lastApp: pid_t?
+    private let menuFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
     private var panel: FloatingPopoverPanel?
     private var engine: FailoverEngine!
     private var cancellables = Set<AnyCancellable>()
@@ -39,13 +47,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         self.engine = FailoverEngine()
 
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // Start small so that the initial placement also works on a crowded bar.
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.autosaveName = "LinkPulse"
         if let button = item.button {
             button.action = #selector(togglePopover(_:))
             button.target = self
-            button.imagePosition = .imageLeft
+            button.imagePosition = .imageOnly
             button.image = cachedStatusDotImage(color: .systemGray, colorKey: -1, frameIndex: nil)
-            button.title = " LinkPulse"
+            button.title = ""
         }
         self.statusItem = item
 
@@ -98,6 +108,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         center.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
         bindStatusItem()
+        statusMonitor = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.checkStatusLayout() }
+        }
+        statusMonitor?.tolerance = 0.2
         engine.start()
         if onboarding {
             UserDefaults.standard.set(true, forKey: "linkpulse.setupShown")
@@ -117,6 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     func applicationWillTerminate(_ notification: Notification) {
         removeEventMonitors()
+        statusMonitor?.invalidate()
+        overflowPanel?.orderOut(nil)
         pulseTimer?.invalidate()
         pulseTimer = nil
         engine?.shutdownAndRestore()
@@ -134,8 +150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     private func openPanel() {
-        guard let panel = panel, let button = statusItem?.button else { return }
-        positionPanel(panel, relativeTo: button)
+        guard let panel else { return }
+        positionPanel(panel)
         panel.makeKeyAndOrderFront(nil)
         engine?.panelVisible = true
         NSApp.activate(ignoringOtherApps: true)
@@ -149,12 +165,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine?.panelVisible = false
     }
 
-    private func positionPanel(_ panel: FloatingPopoverPanel, relativeTo button: NSStatusBarButton) {
-        let buttonWindow = button.window
+    @MainActor
+    private func positionPanel(_ panel: FloatingPopoverPanel) {
+        let buttonWindow = overflowPanel?.isVisible == true ? overflowPanel :
+            (statusLayout.style == .overflow ? nil : statusItem?.button?.window)
         let screen = buttonWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
         guard let screen = screen else { return }
 
-        let buttonFrame = buttonWindow?.frame ?? NSRect(x: screen.frame.midX, y: screen.frame.maxY - 28, width: 80, height: 24)
+        let fallback = NSRect(x: screen.visibleFrame.maxX - 40, y: screen.visibleFrame.maxY, width: 32, height: 24)
+        let buttonFrame = buttonWindow.map { $0.frame.intersects(screen.frame) ? $0.frame : fallback } ?? fallback
         let topBarHeight = max(34.0, screen.frame.maxY - screen.visibleFrame.maxY)
         let topY = min(buttonFrame.minY, screen.frame.maxY - topBarHeight) - 6.0
 
@@ -282,6 +301,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let color = active.map { HealthColor.nsColor(score: $0.score, status: $0.status) } ?? .systemGray
             button.image = cachedStatusDotImage(color: color, colorKey: active?.score ?? -1, frameIndex: frame)
         }
+        if overflowPanel?.isVisible == true { overflowButton?.image = button.image }
+    }
+
+    // NSStatusItem.isVisible alone stays true when macOS runs out of space.
+    // Inspect only our own button and the screen's usable area around the camera.
+    @MainActor
+    private func checkStatusLayout() {
+        guard let item = statusItem, let button = item.button,
+              let screen = button.window?.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let frame = button.window?.frame ?? .zero
+        let right = screen.auxiliaryTopRightArea
+        let limit = right?.minX ?? screen.frame.minX
+        let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let visible = item.isVisible && button.window?.isVisible == true &&
+            button.window?.occlusionState.contains(.visible) == true &&
+            frame.intersects(screen.frame) && frame.minX >= limit - 1
+        let changed = lastScreenFrame != screen.frame || app != lastApp ||
+            (visible && abs(frame.maxX - (lastStatusEdge ?? frame.maxX)) > 12)
+        lastApp = app
+        lastScreenFrame = screen.frame
+        if visible { lastStatusEdge = frame.maxX }
+        let title = menuState.title
+        let width = title.isEmpty ? 0 : ceil((title as NSString).size(withAttributes: [.font: menuFont]).width) + 40
+        let previous = statusLayout.style
+        statusLayout.update(visible: visible, titleWidth: width,
+                            available: max(0, frame.maxX - limit - 4),
+                            now: ProcessInfo.processInfo.systemUptime, layoutChanged: changed)
+        if previous != statusLayout.style {
+            updateStatusItemTitle()
+            updateStatusItemImage()
+        }
+        // Respect an intentionally hidden system menu bar and full-screen spaces.
+        let show = statusLayout.style == .overflow && engine.settings.showOverflowButton &&
+            item.isVisible && screen.visibleFrame.maxY < screen.frame.maxY - 1
+        if show {
+            showOverflowButton(on: screen, matching: button)
+        } else if overflowPanel?.isVisible == true {
+            overflowPanel?.orderOut(nil)
+        }
+    }
+
+    @MainActor
+    private func showOverflowButton(on screen: NSScreen, matching native: NSStatusBarButton) {
+        let rect = NSRect(x: screen.visibleFrame.maxX - 36, y: screen.visibleFrame.maxY - 36,
+                          width: 30, height: 30)
+        if overflowPanel == nil {
+            let badge = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            badge.isReleasedWhenClosed = false
+            badge.level = .floating
+            badge.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+            badge.hidesOnDeactivate = false
+            badge.backgroundColor = .clear
+            badge.isOpaque = false
+            badge.hasShadow = true
+            let button = NSButton(frame: NSRect(origin: .zero, size: rect.size))
+            button.imagePosition = .imageOnly
+            button.isBordered = false
+            button.title = ""
+            button.wantsLayer = true
+            button.layer?.cornerRadius = rect.width / 2
+            button.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+            badge.contentView = button
+            overflowPanel = badge
+            overflowButton = button
+        }
+        overflowButton?.image = native.image
+        overflowButton?.toolTip = native.toolTip
+        overflowButton?.setAccessibilityLabel("LinkPulse. " + (native.toolTip ?? ""))
+        if overflowPanel?.frame != rect { overflowPanel?.setFrame(rect, display: true) }
+        if overflowPanel?.isVisible != true { overflowPanel?.orderFrontRegardless() }
     }
 
     @MainActor
@@ -302,10 +394,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lines.append(engine.backupStatusText)
             if let detail = engine.backupDetail { lines.append(detail) }
         }
-        let text = state.title.isEmpty ? "" : " " + state.title
+        let text = statusLayout.style == .title && !state.title.isEmpty ? " " + state.title : ""
         if button.attributedTitle.string != text {
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
-            button.attributedTitle = NSAttributedString(string: text, attributes: [.font: font])
+            button.imagePosition = text.isEmpty ? .imageOnly : .imageLeft
+            button.attributedTitle = NSAttributedString(string: text, attributes: [.font: menuFont])
+            statusItem?.length = text.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
         }
         button.toolTip = lines.joined(separator: "\n")
         button.setAccessibilityLabel("LinkPulse. " + lines.joined(separator: ". "))

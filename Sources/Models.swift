@@ -302,6 +302,10 @@ public struct AppSettings: Codable, Equatable {
     var limits = SpeedLimits()
     var backups: [BackupTarget] = [.device("usb:any")]
     var retryMinutes = 5
+    // Consecutive failures of the same kind before leaving the current link.
+    // Recovery has its own criteria, independent of this setting.
+    var failoverChecks = 2
+    var showOverflowButton = true
     // Read the previous settings format only. New saves contain the ordered list.
     private enum LegacyKeys: String, CodingKey { case backupMode, backupDevice, wireless, retryMinutes }
 
@@ -386,6 +390,9 @@ public struct AppSettings: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings.default
+        let checks = try c.decodeIfPresent(Int.self, forKey: .failoverChecks) ?? d.failoverChecks
+        failoverChecks = min(5, max(1, checks))
+        showOverflowButton = try c.decodeIfPresent(Bool.self, forKey: .showOverflowButton) ?? d.showOverflowButton
         limits = try c.decodeIfPresent(SpeedLimits.self, forKey: .limits) ?? SpeedLimits()
         limits.normalize()
         saveHistory = try c.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? true
@@ -621,6 +628,36 @@ struct SpeedTestState: Equatable {
         let delay = failures == 1 ? 30 : failures == 2 ? 60 : interval
         next = interval > 0 ? now.addingTimeInterval(Double(delay)) : nil
         phase = error.map(SpeedPhase.failed) ?? (interval > 0 ? .scheduled : .manual)
+    }
+}
+
+/// Give the system time to lay out the native icon before considering a fallback.
+/// Don't alternate between two widths when expanding the title hides the item.
+struct StatusItemLayout {
+    enum Style { case title, icon, overflow }
+    private(set) var style: Style = .icon
+    private var missingSince: TimeInterval?
+    private var blockedWidth: CGFloat?
+
+    mutating func update(visible: Bool, titleWidth: CGFloat, available: CGFloat, now: TimeInterval,
+                         layoutChanged: Bool = false) {
+        if layoutChanged { blockedWidth = nil }
+        if !visible {
+            if style == .title {
+                blockedWidth = titleWidth
+                style = .icon
+                missingSince = now
+            } else if let since = missingSince, now - since >= 1.0 {
+                style = .overflow
+            } else if missingSince == nil {
+                missingSince = now
+            }
+            return
+        }
+        missingSince = nil
+        let fits = titleWidth > 0 && titleWidth <= available
+        let previouslyHidden = blockedWidth.map { titleWidth + 8 >= $0 } ?? false
+        style = fits && !previouslyHidden ? .title : .icon
     }
 }
 

@@ -30,7 +30,12 @@ struct SpeedLimits: Codable, Equatable {
 }
 
 struct SpeedEvidence: Equatable {
-    enum Result { case low, between, recovered, unknown }
+    enum Result {
+        case low, between, recovered, unknown
+        func requiredChecks(_ settings: AppSettings) -> Int {
+            self == .low ? settings.failoverChecks : 2
+        }
+    }
     private(set) var result: Result = .unknown
     private(set) var count = 0
     private(set) var date: Date?
@@ -41,12 +46,12 @@ struct SpeedEvidence: Equatable {
     }
     mutating func record(_ value: Result, at now: Date, settings: AppSettings) {
         if let date, date >= now { return }
-        count = recent(now, settings) && result == value ? min(count + 1, 2) : 1
+        count = recent(now, settings) && result == value ? min(count + 1, value.requiredChecks(settings)) : 1
         date = now
         result = value
     }
     func confirms(_ value: Result, at now: Date, settings: AppSettings) -> Bool {
-        result == value && count >= 2 && recent(now, settings)
+        result == value && count >= value.requiredChecks(settings) && recent(now, settings)
     }
 }
 
@@ -181,7 +186,7 @@ extension AppSettings {
     }
     var browseHotspots: Bool { routingPolicy == .preferHome && wifiBackups.contains(where: \.needsDiscovery) }
     var lowSpeedReason: String {
-        L10n(lang: language).t("Home Wi-Fi below speed limit twice", "Скорость основной сети дважды упала ниже порога")
+        L10n(lang: language).t("Speed below threshold", "Скорость ниже порога")
     }
 }
 

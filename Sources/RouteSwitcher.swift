@@ -14,13 +14,29 @@ public final class RouteSwitcher {
 
     private let queue = DispatchQueue(label: "LinkPulse.routes", qos: .userInitiated)
     typealias Command = (String, [String], TimeInterval) -> CommandResult
+    typealias ServiceReader = () -> [NetworkServiceEntry]?
     private let run: Command
+    private let readServices: ServiceReader
     private let expectedOrder = "LinkPulse.appliedOrder"
     private let expectedGateway = "LinkPulse.appliedGateway"
     private var closing = false
 
-    init(settingsStore: SettingsStore, run: @escaping Command = ShellRunner.runSync) {
+    convenience init(settingsStore: SettingsStore) {
+        self.init(settingsStore: settingsStore, services: NetworkDiscovery.systemServiceOrder, run: ShellRunner.runSync)
+    }
+
+    // Command-only simulations must never read the host's network services.
+    convenience init(settingsStore: SettingsStore, run: @escaping Command) {
+        self.init(settingsStore: settingsStore, services: {
+            let result = run("/usr/sbin/networksetup", ["-listnetworkserviceorder"], 3)
+            guard result.exitCode == 0 else { return nil }
+            return NetworkDiscovery.parseNetworkServiceOrder(result.stdout)
+        }, run: run)
+    }
+
+    init(settingsStore: SettingsStore, services: @escaping ServiceReader, run: @escaping Command) {
         self.run = run
+        self.readServices = services
         self.settingsStore = settingsStore
     }
 
@@ -92,11 +108,11 @@ public final class RouteSwitcher {
         return osa.exitCode == 0
     }
 
-    private func services() -> [String]? {
-        let result = run("/usr/sbin/networksetup", ["-listnetworkserviceorder"], 3)
-        guard result.exitCode == 0 else { return nil }
-        let names = NetworkDiscovery.parseNetworkServiceOrder(result.stdout).filter(\.isEnabled).map(\.name)
-        return names.isEmpty ? nil : names
+    private func services() -> [NetworkServiceEntry]? {
+        guard let list = readServices(), !list.isEmpty,
+              !list.contains(where: { $0.name.isEmpty }),
+              Set(list.map(\.name)).count == list.count else { return nil }
+        return list
     }
 
     private func route() -> (device: String, gateway: String)? {
@@ -136,8 +152,18 @@ public final class RouteSwitcher {
         guard !closing, isAuthorized() else { return .needsAuthorization }
         let defaults = settingsStore.defaults
         let result: CommandResult
-        if let target = channel.serviceName {
-            guard let current = services(), current.contains(target) else { return .failed("Network service unavailable") }
+        if let displayName = channel.serviceName {
+            guard let list = services(), !channel.interfaceName.isEmpty else {
+                return .failed("Network service unavailable")
+            }
+            // A localized name may differ from the actual service name. Only
+            // use the unique enabled service associated with the probed device.
+            let matches = list.filter { $0.isEnabled && $0.device == channel.interfaceName }
+            guard matches.count == 1, let target = matches.first?.name,
+                  !list.contains(where: { $0.name == displayName && $0.name != target }) else {
+                return .failed("Network service unavailable or ambiguous")
+            }
+            let current = list.map(\.name)
             let next = [target] + current.filter { $0 != target }
             if current != next {
                 if defaults.stringArray(forKey: expectedOrder) != current || settingsStore.loadOriginalServiceOrder() == nil {
@@ -146,7 +172,7 @@ public final class RouteSwitcher {
                 defaults.set(next, forKey: expectedOrder)
                 result = reorder(next)
                 guard result.exitCode == 0 else {
-                    if services() == current { defaults.set(current, forKey: expectedOrder) }
+                    if services()?.map(\.name) == current { defaults.set(current, forKey: expectedOrder) }
                     return failure(result)
                 }
             }
@@ -215,7 +241,7 @@ public final class RouteSwitcher {
     private func restore() -> Bool {
         let defaults = settingsStore.defaults
         if let original = settingsStore.loadOriginalServiceOrder() {
-            guard isAuthorized(), let current = services() else { return false }
+            guard isAuthorized(), let current = services()?.map(\.name) else { return false }
             let expected = defaults.stringArray(forKey: expectedOrder)
             let common = Set(current).intersection(expected ?? original)
             // Preserve manual changes and the positions of newly added services.
@@ -224,7 +250,8 @@ public final class RouteSwitcher {
                 var iterator = original.filter(surviving.contains).makeIterator()
                 let restored = current.map { surviving.contains($0) ? iterator.next() ?? $0 : $0 }
                 if current != restored {
-                    guard reorder(restored).exitCode == 0, verify({ services() == restored }) else { return false }
+                    guard Set(restored) == Set(current), reorder(restored).exitCode == 0,
+                          verify({ services()?.map(\.name) == restored }) else { return false }
                 }
             }
             settingsStore.saveOriginalServiceOrder(nil)

@@ -112,6 +112,7 @@ struct FailoverSettingsView: View {
                 }
             }
             ConnectionSection { limits }
+            ConnectionSection { timing }
         }
         .onChange(of: engine.settings.limits) { updated in draft = LimitDraft(updated) }
         .onChange(of: confirming) { ready in if !ready { trialID = nil } }
@@ -458,8 +459,8 @@ struct FailoverSettingsView: View {
                             .disabled(candidate == nil)
                     }
                 }
-                note(l.t("Switch after two low results in a row. Set a limit to 0 to skip that direction.",
-                         "Переход после двух замеров подряд ниже порога. Ноль отключает проверку направления."))
+                note(l.t("Set a limit to 0 to skip that direction.",
+                         "Ноль отключает проверку этого направления."))
                 if !rule.active {
                     note(l.t("Set at least one lower limit above zero.", "Задай хотя бы один порог выше нуля."), warning: true)
                 } else if engine.settings.routingPolicy != .preferHome {
@@ -476,22 +477,74 @@ struct FailoverSettingsView: View {
                              "Выбери интервал проверки скорости."), warning: true)
                 }
             }
+        }
+        .disabled(busy)
+    }
+
+    private var timing: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ConnectionTitle(title: l.t("Checks & switching", "Проверки и переключение"), icon: "timer")
+            timingPicker(l.t("Check connection", "Проверять связь"), $engine.settings.pingIntervalSec,
+                         [3, 5, 10, 15], label: l.secShort)
+            timingPicker(l.t("Test speed", "Проверять скорость"), $engine.settings.speedtestIntervalSec,
+                         SpeedtestIntervalOption.allCases.map(\.rawValue)) { seconds in
+                SpeedtestIntervalOption(rawValue: seconds).map(l.speedtestIntervalTitle) ?? l.secShort(seconds)
+            }
             Divider()
-            HStack {
-                let title = l.t("Speed check", "Проверять скорость")
-                Text(title)
-                Spacer()
-                Picker(title, selection: $engine.settings.speedtestIntervalSec) {
-                    ForEach(SpeedtestIntervalOption.allCases) { option in
-                        Text(l.speedtestIntervalTitle(option)).tag(option.rawValue)
-                    }
+            timingPicker(l.t("Switch to backup", "Переход на резерв"), $engine.settings.failoverChecks,
+                         Array(1...5)) { count in
+                if count == 1 { return l.t("On first failure", "При первом сбое") }
+                let failures = count == 5 ? "сбоев" : "сбоя"
+                return l.t("\(count) failures in a row", "\(count) \(failures) подряд")
+            }
+            if engine.settings.failoverChecks > 1 && engine.settings.thresholdPolicy {
+                note(l.t("Connection failures and low speeds are counted separately. Low speeds are retested sooner.",
+                         "Сбои связи и падения скорости считаются отдельно. При падении скорости замер повторяется раньше."))
+            }
+            timingPicker(l.t("Pause between switches", "Пауза между переключениями"),
+                         $engine.settings.antiFlapCooldownSec, [15, 30, 45, 60, 120, 300, 600]) { seconds in
+                if seconds >= 60 && seconds.truncatingRemainder(dividingBy: 60) == 0 {
+                    return l.t("\(Int(seconds / 60)) min", "\(Int(seconds / 60)) мин")
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .fixedSize()
+                return seconds.formatted() + l.t("s", " с")
+            }
+            note(l.t("If the connection drops, the pause is at most 15 seconds.",
+                     "При потере связи пауза не превышает 15 с."))
+            if !engine.settings.wifiBackups.isEmpty {
+                Divider()
+                let title = l.t("Recheck primary Wi-Fi", "Проверять основную сеть Wi-Fi")
+                let minutes = engine.settings.retryMinutes
+                let duration = l.t("\(minutes) min", "\(minutes) мин")
+                HStack(spacing: 8) {
+                    Text(title)
+                    Spacer(minLength: 0)
+                    Text(duration).monospacedDigit()
+                    Stepper(title, value: $engine.settings.retryMinutes, in: 1...60)
+                        .labelsHidden()
+                        .accessibilityValue(duration)
+                }
+                note(l.t("Each recheck briefly disconnects backup Wi-Fi.",
+                         "При проверке резервный Wi-Fi ненадолго отключается."))
             }
         }
         .disabled(busy)
+    }
+
+    private func timingPicker<Value: Hashable>(_ title: String, _ selection: Binding<Value>,
+                                               _ choices: [Value], label: @escaping (Value) -> String) -> some View {
+        // Keep custom intervals from older settings visible until the user picks a new one.
+        let current = selection.wrappedValue
+        let options = choices.contains(current) ? choices : choices + [current]
+        return HStack(spacing: 8) {
+            Text(title)
+            Spacer(minLength: 0)
+            Picker(title, selection: selection) {
+                ForEach(options, id: \.self) { value in Text(label(value)).tag(value) }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+        }
     }
 
     private func limitRow(_ title: String, icon: String, lower: Binding<String>, recovery: Binding<String>) -> some View {

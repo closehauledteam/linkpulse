@@ -2,6 +2,8 @@ import Foundation
 
 func testTransferPolicy() {
     testMenuBarState()
+    testCheckSettings()
+    testMenuOverflow()
     testBackupSettings()
     let now = Date(timeIntervalSinceReferenceDate: 700_000_000)
     var config = AppSettings.default
@@ -259,6 +261,66 @@ func testTransferPolicy() {
     let sanitized = roundTrip(config)
     expect(sanitized?.limits.recoveryUp == 2.5 && sanitized?.retryMinutes == 1,
            "Decoding enforces hysteresis and bounds the retry period")
+}
+
+private func testCheckSettings() {
+    let decoder = JSONDecoder()
+    let legacy = try? decoder.decode(AppSettings.self, from: Data(#"{"homeWiFiSSID":"Home"}"#.utf8))
+    expect(legacy?.failoverChecks == 2 && legacy?.showOverflowButton == true,
+           "An upgrade keeps the two-check threshold and enables compact fallback")
+    for (raw, expected) in [(0, 1), (10, 5)] {
+        let data = Data("{\"failoverChecks\":\(raw)}".utf8)
+        let settings = try? decoder.decode(AppSettings.self, from: data)
+        expect(settings?.failoverChecks == expected, "Stored failure count is clamped to \(expected)")
+    }
+    for required in 1...5 {
+        var settings = AppSettings.default
+        settings.failoverChecks = required
+        settings.speedtestIntervalSec = 120
+        settings.pingIntervalSec = 10
+        settings.antiFlapCooldownSec = 300
+        settings.retryMinutes = 13
+        settings.showOverflowButton = false
+        let saved = try? decoder.decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        expect(saved == settings, "Check intervals and menu preference survive restart for \(required) failures")
+        var evidence = SpeedEvidence()
+        var now = Date(timeIntervalSince1970: 12345)
+        for check in 1...required {
+            now.addTimeInterval(10)
+            evidence.record(.low, at: now, settings: settings)
+            expect(evidence.confirms(.low, at: now, settings: settings) == (check == required),
+                   "Only fresh low result \(required) of \(required) triggers failover, checked \(check)")
+        }
+        now.addTimeInterval(10)
+        evidence.record(.recovered, at: now, settings: settings)
+        expect(!evidence.confirms(.recovered, at: now, settings: settings), "Recovery keeps independent hysteresis")
+        now.addTimeInterval(10)
+        evidence.record(.recovered, at: now, settings: settings)
+        expect(evidence.confirms(.recovered, at: now, settings: settings), "Two fresh recovery results allow return")
+    }
+}
+
+private func testMenuOverflow() {
+    var layout = StatusItemLayout()
+    layout.update(visible: true, titleWidth: 96, available: 140, now: 0)
+    expect(layout.style == .title, "Keep network and speed when the menu has room")
+    layout.update(visible: true, titleWidth: 96, available: 60, now: 1)
+    expect(layout.style == .icon, "Camera cutout shrinks the label to the native icon")
+    layout.update(visible: true, titleWidth: 96, available: 145, now: 2)
+    expect(layout.style == .title, "Restore the label after the usable width increases")
+    layout.update(visible: false, titleWidth: 96, available: 145, now: 3)
+    expect(layout.style == .icon, "Menu overflow tries the square icon first")
+    layout.update(visible: true, titleWidth: 96, available: 145, now: 4)
+    expect(layout.style == .icon, "The same hidden label is not repeatedly reinserted")
+    layout.update(visible: false, titleWidth: 96, available: 0, now: 5)
+    layout.update(visible: false, titleWidth: 96, available: 0, now: 5.2)
+    expect(layout.style == .icon, "A momentary layout change does not create a duplicate button")
+    layout.update(visible: false, titleWidth: 96, available: 0, now: 6.1)
+    expect(layout.style == .overflow, "Keep a clickable fallback if even the icon is hidden")
+    layout.update(visible: true, titleWidth: 96, available: 145, now: 7, layoutChanged: true)
+    expect(layout.style == .title, "Remove the fallback once the native status item is back")
+    layout.update(visible: true, titleWidth: 0, available: 145, now: 8)
+    expect(layout.style == .icon, "Icon-only preference stays compact on large screens")
 }
 
 private func testMenuBarState() {

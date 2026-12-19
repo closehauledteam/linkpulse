@@ -87,6 +87,7 @@ private actor SimulatedTransfer: ChannelProbing {
     private let radio: SimulatedRadio?
     init(radio: SimulatedRadio? = nil) { self.radio = radio }
     var upload = 1.0
+    func slowDown() { upload = 1 }
     func restore() { upload = 8 }
     func probeHealth(interface: String, targetHost: String, packetCount: Int) async -> HealthProbeResult {
         let online = await radio?.httpsOK(interface) ?? true
@@ -110,6 +111,11 @@ func testWirelessFlow() async {
     await exerciseBackup(saved: true)
     await exerciseBackup(saved: true, lowPower: true)
     await testBackupSelection()
+    await testFailedRouteCooldown()
+    for failure in TimingFailure.allCases {
+        await testSwitchTiming(failure, checks: 1)
+        await testSwitchTiming(failure, checks: 3)
+    }
     for scenario in OrderedFailover.allCases {
         await testOrderedFailover(scenario)
     }
@@ -122,6 +128,164 @@ func testWirelessFlow() async {
     await trialSavedWiFi(routeDelay: 20, expecting: .noRoute)
     await trialSavedWiFi(routeDelay: 4, httpsFailures: 2, optIn: true, expecting: nil)
     await trialSavedWiFi(httpsFailures: 3, optIn: true, expecting: .noInternet)
+}
+
+private enum TimingFailure: CaseIterable { case lowUpload, lostInternet, lostRoute }
+
+@MainActor
+private func testFailedRouteCooldown() async {
+    let suite = "LinkPulse.RouteCooldown.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = SettingsStore(defaults: defaults)
+    var prefs = AppSettings.default
+    prefs.homeWiFiSSID = "Home"
+    prefs.backups = [.device("usb:any")]
+    prefs.antiFlapCooldownSec = 120
+    prefs.failoverChecks = 2
+    store.saveSettings(prefs)
+    let mock = SimulatedRadio()
+    mock.time = Date(timeIntervalSinceReferenceDate: 2_000_000_000)
+    mock.usb = true
+    var secondUSB = false
+    var attempts: [String] = []
+    let engine = FailoverEngine(store: store, prober: SimulatedTransfer(radio: mock), powerMode: { false },
+        radio: mock, clock: { mock.time }, testRoute: { channel in
+            attempts.append(channel.interfaceName)
+            return .failed("Route unavailable")
+        }, discover: {
+            var interfaces = mock.discover()
+            if secondUSB {
+                interfaces.append(.init(interfaceName: "en6", serviceName: "Second USB", hardwarePort: "iPhone USB",
+                    ipAddress: "172.20.11.3", gateway: "172.20.11.1", ssid: nil, kind: .iphoneUSB,
+                    isPrimaryDefaultRoute: false))
+            }
+            return interfaces
+        })
+    defer { engine.stop() }
+    func tick(_ seconds: TimeInterval) async {
+        mock.time.addTimeInterval(seconds)
+        await engine.runProbeCycle(forceSpeedtest: false)
+        for _ in 0..<500 {
+            if !engine.isRunningSpeedtest { return }
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        expect(false, "Simulated USB retry probe did not settle")
+    }
+
+    await tick(0)
+    await tick(10)
+    await tick(1)
+    expect(attempts == ["en5"] && engine.events.isEmpty,
+           "A failed USB route is attempted once after two low uploads and is not logged as a switch")
+    secondUSB = true
+    await tick(16)
+    expect(engine.activeChannel?.needsBackup(at: mock.time, settings: engine.settings) == true &&
+           engine.channels.first(where: { $0.interfaceName == "en5" })?.httpOK == true &&
+           attempts == ["en5", "en6"],
+           "At +16s the 120s pause blocks only the failed route while a new USB target is eligible")
+    mock.offline = ["Home"]
+    await tick(1)
+    expect(attempts == ["en5", "en6"], "One failed HTTPS probe is not a confirmed outage")
+    await tick(1)
+    expect(attempts == ["en5", "en6", "en5"] && engine.activeChannel?.ssid == "Home" && engine.events.isEmpty,
+           "After two failed HTTPS probes the working USB link is eligible again before the normal pause expires")
+}
+
+@MainActor
+private func testSwitchTiming(_ failure: TimingFailure, checks: Int) async {
+    let suite = "LinkPulse.Timing.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = SettingsStore(defaults: defaults)
+    var prefs = AppSettings.default
+    prefs.homeWiFiSSID = "Home"
+    prefs.backups = [.wifi(.init(enabled: true, deviceName: "Phone"))]
+    prefs.failoverChecks = checks
+    prefs.retryMinutes = failure == .lostInternet ? 5 : 1
+    prefs.antiFlapCooldownSec = failure == .lostInternet ? 45 : 120
+    store.saveSettings(prefs)
+    let mock = SimulatedRadio()
+    // Keep transfer timestamps on the injected clock even when the real clock advances.
+    mock.time = Date(timeIntervalSinceReferenceDate: 2_000_000_000)
+    let transfers = SimulatedTransfer(radio: mock)
+    await transfers.restore()
+    let engine = FailoverEngine(store: store, prober: transfers, powerMode: { false },
+        radio: mock, clock: { mock.time }, discover: { mock.discover() })
+    defer { engine.stop() }
+
+    func tick(_ seconds: TimeInterval) async {
+        mock.time.addTimeInterval(seconds)
+        await engine.runProbeCycle(forceSpeedtest: false)
+        // A successful radio change queues a separate rediscovery task.
+        for _ in 0..<500 {
+            if !engine.isSwitching && !engine.isRunningSpeedtest && !engine.isProbing &&
+                engine.activeChannel?.ssid == mock.discover().first(where: { $0.isPrimaryDefaultRoute })?.ssid {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        expect(false, "\(failure): simulated probe did not settle")
+    }
+    func sample(bad: Bool, after seconds: TimeInterval) async {
+        switch failure {
+        case .lowUpload:
+            if bad { await transfers.slowDown() } else { await transfers.restore() }
+        case .lostInternet:
+            mock.offline = bad ? ["Home"] : []
+        case .lostRoute:
+            mock.missingPrimaryIP = bad
+            mock.missingSSID = bad
+        }
+        await tick(seconds)
+        if failure == .lowUpload {
+            // The next health cycle consumes the asynchronous speed test once.
+            await tick(1)
+        }
+    }
+
+    await tick(0)
+    if checks == 3 {
+        await sample(bad: true, after: 30)
+        await sample(bad: true, after: 9)
+        expect(mock.log.isEmpty, "\(failure): two failures do not meet a three-check threshold")
+        await sample(bad: false, after: 9)
+    }
+    await sample(bad: true, after: 30)
+    if checks == 3 {
+        await sample(bad: true, after: 9)
+        expect(mock.log.isEmpty, "\(failure): a healthy sample resets the failure streak")
+        await sample(bad: true, after: 9)
+    }
+    expect(mock.log == ["Phone"] && engine.canReturnHome,
+           "\(failure): switch on exactly \(checks) consecutive failures without forcing a test")
+
+    guard checks == 1 else { return }
+    mock.missingPrimaryIP = false
+    mock.missingSSID = false
+    mock.offline = []
+    await transfers.restore()
+    switch failure {
+    case .lostInternet:
+        await tick(30)
+        engine.settings.retryMinutes = 1
+        await tick(29)
+        expect(mock.log == ["Phone"], "Shortening the Wi-Fi interval does not trigger an early recheck")
+        await tick(1)
+        expect(mock.log == ["Phone", "Home"], "An edited recheck interval includes time already spent on Wi-Fi backup")
+    case .lowUpload:
+        await tick(60)
+        await tick(59)
+        expect(mock.log == ["Phone"], "A working Wi-Fi backup is not interrupted during the configured cooldown")
+        await tick(1)
+        expect(mock.log == ["Phone", "Home"], "An overdue Wi-Fi recheck runs when the cooldown expires")
+    case .lostRoute:
+        mock.offline = ["Phone"]
+        await tick(14)
+        expect(mock.log == ["Phone"], "A failed backup still respects the emergency guard")
+        await tick(1)
+        expect(mock.log == ["Phone", "Home"], "A failed backup can be replaced after 15 seconds despite a longer cooldown")
+    }
 }
 
 @MainActor
