@@ -284,13 +284,20 @@ let maxP = AppSettings.default.applyingPreset(.max)
 expect(eco.pingIntervalSec == 10 && eco.speedtestSizeKB == 256 && eco.adaptiveBackupProbing, "eco preset applies expected values")
 expect(maxP.pingIntervalSec == 3 && maxP.speedtestSizeKB == 1024 && !maxP.adaptiveBackupProbing, "max preset applies expected values")
 
-// 16. Test Localization (EN default + UK distinct strings)
+// 16. Test Localization (EN default + RU distinct strings)
 expect(AppSettings.default.language == .en, "default language is English (.en)")
 expect(decodedLegacy?.language == .en, "legacy AppSettings JSON defaults language to .en")
+expect(AppLanguage.allCases == [.en, .ru], "Language picker offers English and Russian")
+let oldLanguageData = Data(#"{"language":"uk","homeWiFiSSID":"MyRouter"}"#.utf8)
+let migratedSettings = try? JSONDecoder().decode(AppSettings.self, from: oldLanguageData)
+expect(migratedSettings?.language == .ru && migratedSettings?.homeWiFiSSID == "MyRouter",
+       "Legacy language choice migrates to Russian without losing network settings")
+let encodedLanguage = try? JSONEncoder().encode(migratedSettings?.language)
+expect(encodedLanguage == Data(#""ru""#.utf8), "Migrated language saves with the Russian code")
 let lEn = L10n(lang: .en)
-let lUk = L10n(lang: .uk)
-expect(!lEn.settingsTitle.isEmpty && !lUk.settingsTitle.isEmpty && lEn.settingsTitle != lUk.settingsTitle, "EN and UK localizations have distinct non-empty strings")
-expect(!lEn.quitAndRestore.isEmpty && !lUk.quitAndRestore.isEmpty && lEn.quitAndRestore != lUk.quitAndRestore, "EN and UK quit button strings differ")
+let lRu = L10n(lang: .ru)
+expect(!lEn.settingsTitle.isEmpty && !lRu.settingsTitle.isEmpty && lEn.settingsTitle != lRu.settingsTitle, "EN and RU localizations have distinct non-empty strings")
+expect(!lEn.quitAndRestore.isEmpty && !lRu.quitAndRestore.isEmpty && lEn.quitAndRestore != lRu.quitAndRestore, "EN and RU quit button strings differ")
 
 // 17. Test stale backup/home data does NOT advance streaks when omitted from freshlyProbedInterfaces
 let staleNow = Date()
@@ -791,13 +798,13 @@ private func testPersistence() async {
 private func testChartAnchorsAndRelativeTime() async {
     let now = Date()
     let en = L10n(lang: .en)
-    let uk = L10n(lang: .uk)
+    let ru = L10n(lang: .ru)
     expect(RelativeTime.formatAgo(since: now.addingTimeInterval(-24), now: now, l10n: en) == "24s ago", "relative ago seconds EN")
-    expect(RelativeTime.formatAgo(since: now.addingTimeInterval(-305), now: now, l10n: uk) == "5 хв тому", "relative ago minutes UK")
+    expect(RelativeTime.formatAgo(since: now.addingTimeInterval(-305), now: now, l10n: ru) == "5 мин назад", "relative ago minutes RU")
     expect(RelativeTime.formatAgo(since: now.addingTimeInterval(-4320), now: now, l10n: en) == "1h 12m ago", "relative ago hours+minutes EN")
     expect(RelativeTime.formatAgo(since: now.addingTimeInterval(15), now: now, l10n: en) == "0s ago", "relative ago clamps future to 0s")
     expect(RelativeTime.formatUntil(now.addingTimeInterval(245), now: now, l10n: en) == "in 4m", "relative until minutes EN")
-    expect(RelativeTime.formatUntil(now.addingTimeInterval(3600), now: now, l10n: uk) == "через 1 год", "relative until exact hour UK")
+    expect(RelativeTime.formatUntil(now.addingTimeInterval(3600), now: now, l10n: ru) == "через 1 ч", "relative until exact hour RU")
 
     let legacyJSON = #"{"language":"en","homeWiFiSSID":"","speedtestIntervalSec":120,"speedtestSizeKB":512,"pingIntervalSec":5,"pingPacketCount":4,"pingTargetHost":"1.1.1.1","adaptiveBackupProbing":true,"compactMenuBar":false,"emergencyLossThresholdPct":20,"smartUpgradeScoreDelta":20,"antiFlapCooldownSec":45,"customNamesByKey":{},"manualHomeInterfaces":[]}"#
     let decoded = try? JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))

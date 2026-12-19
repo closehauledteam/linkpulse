@@ -105,7 +105,7 @@ public struct RouteTraceView: View {
     private func controlsCard(_ l: L10n) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if !engine.channels.isEmpty {
-                Picker(l.t("Interface", "Інтерфейс"), selection: $selectedInterface) {
+                Picker(l.t("Interface", "Подключение"), selection: $selectedInterface) {
                     ForEach(engine.channels) { ch in
                         let suffix = ch.isActive ? " · " + l.activeBadge : ""
                         Text("\(ch.displayName) (\(ch.interfaceName))\(suffix)").tag(ch.interfaceName)
@@ -162,21 +162,21 @@ public struct RouteTraceView: View {
         case .resolving:
             HStack(spacing: 6) {
                 ProgressView().scaleEffect(0.55)
-                Text(l.t("Resolving host…", "Визначення адреси…"))
+                Text(l.t("Resolving host…", "Поиск адреса…"))
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
             }
         case .discovering:
             HStack(spacing: 6) {
                 ProgressView().scaleEffect(0.55)
-                Text(l.t("Discovering route hops…", "Пошук вузлів маршруту…"))
+                Text(l.t("Discovering route hops…", "Поиск узлов маршрута…"))
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
             }
         case .probing(let round, let total):
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
-                    Text(l.t("Measuring hops", "Перевірка вузлів"))
+                    Text(l.t("Measuring hops", "Проверка узлов"))
                     Spacer()
                     Text("\(round) / \(total)")
                         .monospacedDigit()
@@ -232,10 +232,10 @@ public struct RouteTraceView: View {
             Image(systemName: "point.3.connected.trianglepath.dotted")
                 .font(.system(size: 26))
                 .foregroundColor(.secondary)
-            Text(l.t("Pinpoint where packets drop or slow down", "Знайдіть, на якому вузлі падає чи гальмує мережа"))
+            Text(l.t("Pinpoint where packets drop or slow down", "Где теряются или задерживаются пакеты"))
                 .font(.system(size: 12, weight: .semibold))
                 .multilineTextAlignment(.center)
-            Text(l.t("Runs a quick 10-round check across your router, ISP, and upstream hops. No background activity.", "Швидка перевірка у 10 раундів через роутер, провайдера та магістраль. Без фонового навантаження."))
+            Text(l.t("Runs a quick 10-round check across your router, ISP, and upstream hops. No background activity.", "Приложение 10 раз проверит роутер, провайдера и следующие узлы. Фоновых проверок нет."))
                 .font(.system(size: 10.5))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)

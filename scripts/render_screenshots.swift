@@ -155,12 +155,12 @@ struct ScreenshotRenderer {
                 }
             }.padding(20).frame(width: 392, height: 568).background(Color(NSColor.windowBackgroundColor))
             render(previews, size: NSSize(width: 392, height: 568), to: "\(outDir)/chart-periods.png")
-            var uk = demoSettings
-            uk.language = .uk
+            var ru = demoSettings
+            ru.language = .ru
             let alternate = FailoverEngine(demoChannels: [wifiChannel, iphoneChannel, androidChannel],
-                                            demoEvents: demoEvents, settings: uk)
-            renderTab(.dashboard, engine: alternate, to: "\(outDir)/dashboard-uk.png")
-            renderTab(.settings, engine: alternate, to: "\(outDir)/settings-uk.png")
+                                            demoEvents: demoEvents, settings: ru)
+            renderTab(.dashboard, engine: alternate, to: "\(outDir)/dashboard-ru.png")
+            renderTab(.settings, engine: alternate, to: "\(outDir)/settings-ru.png")
             let plot = NSHostingView(rootView: ChannelPlot(engine: engine, ch: wifiChannel, metric: .constant(.speed)))
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 200),
                                   styleMask: [.borderless], backing: .buffered, defer: false)

@@ -211,6 +211,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     private func bindStatusItem() {
+        engine.$wifiCheck.combineLatest(engine.$isAuthorized, engine.$isSwitching)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _, _ in
+                self?.updateStatusItemTitle()
+                self?.updateStatusItemImage()
+            }
+            .store(in: &cancellables)
+
         Publishers.CombineLatest3(engine.$channels, engine.$mode, engine.$settings)
             .receive(on: RunLoop.main)
             .sink { [weak self] _, _, _ in
@@ -256,8 +264,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.image = cachedStatusDotImage(color: .systemGray, colorKey: -1, frameIndex: frame)
             return
         }
-        let dotColor = HealthColor.nsColor(score: active.score, status: active.status)
-        let colorKey = active.status == .offline ? -2 : active.score
+        let warning = active.status != .offline && engine.backupUnavailable
+        let dotColor = warning ? NSColor.systemOrange : HealthColor.nsColor(score: active.score, status: active.status)
+        let colorKey = warning ? -3 : (active.status == .offline ? -2 : active.score)
         button.image = cachedStatusDotImage(color: dotColor, colorKey: colorKey, frameIndex: frame)
     }
 
@@ -285,6 +294,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let includeName = !engine.settings.compactMenuBar && ![MenuMetric.minimal, .connection].contains(engine.settings.menuMetric)
         let text = (includeName ? " " + active.menuBarShortName : "") + (metric.isEmpty ? "" : " " + metric) + lockSuffix
         button.toolTip = active.displayName + " · " + (speed ?? "—") + " · " + (ping ?? "—")
+        if engine.settings.routingPolicy == .preferHome {
+            button.toolTip = (button.toolTip ?? "") + "\n" + engine.backupLabel + " · " +
+                (engine.backupDetail ?? engine.backupStatusText)
+        }
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
         button.attributedTitle = NSAttributedString(string: text, attributes: [.font: font])
     }

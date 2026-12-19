@@ -35,353 +35,400 @@ public struct SettingsView: View {
             }
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    // Basic settings
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(l.basicHeader)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.secondary)
-
-                        Picker(l.t("Switching", "Перемикання"), selection: $engine.settings.routingPolicy) {
-                            Text(l.t("Prefer home Wi-Fi", "Домашній Wi-Fi")).tag(RoutingPolicy.preferHome)
-                            Text(l.t("Best quality", "Найкраща якість")).tag(RoutingPolicy.bestQuality)
-                            Text(l.t("Failover only", "Лише при збоях")).tag(RoutingPolicy.failoverOnly)
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker(l.languageLabel, selection: $engine.settings.language) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
                         }
-                        .controlSize(.small)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
 
+                    VStack(alignment: .leading, spacing: 8) {
                         homeNetwork(l)
                         Divider()
+                        backupChoice(l)
                         FailoverSettingsView(engine: engine, hotspot: engine.hotspot)
-                        Divider()
-
-                        // Speedtest interval
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(l.speedtestFreqLabel)
-                                .font(.system(size: 12, weight: .semibold))
-
-                            Picker("", selection: Binding(
-                                get: { engine.settings.speedtestIntervalSec },
-                                set: { engine.settings.speedtestIntervalSec = $0 }
-                            )) {
-                                ForEach(SpeedtestIntervalOption.allCases) { opt in
-                                    Text(l.speedtestIntervalTitle(opt)).tag(opt.rawValue)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                        }
-
-                        // Test payload size
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(l.t("Download test size", "Розмір тесту завантаження"))
-                                .font(.system(size: 12, weight: .semibold))
-
-                            Picker("", selection: Binding(
-                                get: { engine.settings.speedtestSizeKB },
-                                set: { engine.settings.speedtestSizeKB = $0 }
-                            )) {
-                                Text(l.sizeKB(256)).tag(256)
-                                Text(l.sizeKB(512)).tag(512)
-                                Text(l.sizeKB(1024)).tag(1024)
-                                Text(l.sizeKB(2048)).tag(2048)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                        }
-
-                        Text(l.t("Each test also sends up to 256 KiB of sample data. Daily limits include both directions.",
-                                 "Кожен тест також надсилає до 256 КіБ тестових даних. Денний ліміт охоплює обидва напрямки."))
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Picker(l.t("Menu bar", "Смуга меню"), selection: $engine.settings.menuMetric) {
-                            Text(l.t("Speed or ping", "Швидкість або пінг")).tag(MenuMetric.automatic)
-                            Text(l.chartScore).tag(MenuMetric.score)
-                            Text(l.chartPing).tag(MenuMetric.latency)
-                            Text(l.t("Speed + ping", "Швидкість і пінг")).tag(MenuMetric.combined)
-                            Text(l.t("Connection", "Підключення")).tag(MenuMetric.connection)
-                            Text(l.t("Dot only", "Лише крапка")).tag(MenuMetric.minimal)
-                        }.controlSize(.small)
-                        if engine.settings.menuMetric != .minimal && engine.settings.menuMetric != .connection {
-                            Toggle(l.t("Hide connection name", "Приховати назву підключення"), isOn: $engine.settings.compactMenuBar)
-                                .font(.system(size: 11.5))
-                        }
                     }
+                    .font(.system(size: 12))
+                    .controlSize(.small)
                     .padding(10)
                     .background(Color.primary.opacity(0.05))
                     .cornerRadius(10)
 
-                    // Language selector (instant live switch)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(l.languageLabel)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.secondary)
-
-                        Picker("", selection: Binding(
-                            get: { engine.settings.language },
-                            set: { engine.settings.language = $0 }
-                        )) {
-                            ForEach(AppLanguage.allCases) { lang in
-                                Text(lang.displayName).tag(lang)
-                            }
+                    DisclosureGroup {
+                        VStack(alignment: .leading, spacing: 12) {
+                            secondarySettings(l)
+                            networkSettings(l)
                         }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
+                        .padding(.top, 8)
+                    } label: {
+                        Text(l.t("Advanced", "Дополнительно"))
+                            .font(.system(size: 12, weight: .semibold))
                     }
-
-                    // Presets
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(l.presetsHeader)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.secondary)
-
-                        HStack(spacing: 6) {
-                            presetButton(.eco, title: l.presetTitle(.eco), subtitle: l.presetEcoSub)
-                            presetButton(.balanced, title: l.presetTitle(.balanced), subtitle: l.presetBalancedSub)
-                            presetButton(.max, title: l.presetTitle(.max), subtitle: l.presetMaxSub)
-                        }
-                    }
-
-                    if #available(macOS 13, *) {
-                        LoginOption(l: l)
-                    }
-                    linkOptions(l)
-                    DiagnosticSettings(engine: engine, l: l)
-
-                    // Advanced settings
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(l.advancedHeader)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.secondary)
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(l.primaryCheckIntervalLabel)
-                                .font(.system(size: 12, weight: .semibold))
-
-                            Picker("", selection: Binding(
-                                get: { engine.settings.pingIntervalSec },
-                                set: { engine.settings.pingIntervalSec = $0 }
-                            )) {
-                                Text(l.secFull(3)).tag(3)
-                                Text(l.secFull(5)).tag(5)
-                                Text(l.secFull(10)).tag(10)
-                                Text(l.secFull(15)).tag(15)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                        }
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Toggle(l.adaptiveBackupLabel, isOn: Binding(
-                                get: { engine.settings.adaptiveBackupProbing },
-                                set: { engine.settings.adaptiveBackupProbing = $0 }
-                            ))
-                            .font(.system(size: 11.5, weight: .medium))
-
-                            Text(l.adaptiveBackupDesc)
-                                .font(.system(size: 10))
-                                .foregroundColor(.secondary)
-                        }
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(l.packetsPerPingLabel)
-                                .font(.system(size: 12, weight: .semibold))
-
-                            Picker("", selection: Binding(
-                                get: { engine.settings.pingPacketCount },
-                                set: { engine.settings.pingPacketCount = $0 }
-                            )) {
-                                Text(l.packetsShort(2)).tag(2)
-                                Text(l.packetsShort(4)).tag(4)
-                                Text(l.packetsShort(6)).tag(6)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                        }
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(l.pingHostLabel)
-                                .font(.system(size: 12, weight: .semibold))
-
-                            HStack(spacing: 6) {
-                                Button("1.1.1.1") {
-                                    pingHostInput = "1.1.1.1"
-                                    engine.settings.pingTargetHost = "1.1.1.1"
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-
-                                Button("8.8.8.8") {
-                                    pingHostInput = "8.8.8.8"
-                                    engine.settings.pingTargetHost = "8.8.8.8"
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-
-                                TextField("1.1.1.1", text: $pingHostInput)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 11, design: .monospaced))
-
-                                Button(l.okButton) {
-                                    let trimmed = pingHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    engine.settings.pingTargetHost = trimmed.isEmpty ? "1.1.1.1" : trimmed
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.mini)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(l.lossThresholdLabel)
-                                    .font(.system(size: 11.5))
-                                Spacer()
-                                Text("\(Int(engine.settings.emergencyLossThresholdPct))%")
-                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                            }
-
-                            Slider(
-                                value: Binding(
-                                    get: { engine.settings.emergencyLossThresholdPct },
-                                    set: { engine.settings.emergencyLossThresholdPct = $0 }
-                                ),
-                                in: 10...50,
-                                step: 5
-                            )
-                        }
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(l.cooldownLabel)
-                                .font(.system(size: 12, weight: .semibold))
-
-                            Picker("", selection: Binding(
-                                get: { Int(engine.settings.antiFlapCooldownSec) },
-                                set: { engine.settings.antiFlapCooldownSec = TimeInterval($0) }
-                            )) {
-                                Text(l.secShort(15)).tag(15)
-                                Text(l.secShort(30)).tag(30)
-                                Text(l.secShort(45)).tag(45)
-                                Text(l.secShort(60)).tag(60)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                        }
-
-                        Button(l.resetDefaultsButton) {
-                            engine.resetSettingsToDefault()
-                            pingHostInput = engine.settings.pingTargetHost
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(10)
-                    .background(Color.primary.opacity(0.05))
-                    .cornerRadius(10)
-
-                    // System permissions
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Image(systemName: engine.isAuthorized ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                                .foregroundColor(engine.isAuthorized ? .green : .orange)
-                            Text(engine.isAuthorized ? l.ruleInstalled : l.ruleMissing)
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-
-                        Text(l.t("Only needed to switch between separate connections such as Wi-Fi and USB. Instant Hotspot works without this permission.",
-                                 "Потрібно лише для перемикання окремих з’єднань, як-от Wi-Fi та USB. Instant Hotspot працює без цього дозволу."))
-                            .font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
-                        Text(l.ruleExplanation)
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-
-                        HStack {
-                            if engine.isAuthorized {
-                                Button(l.removeRuleButton) {
-                                    Task { await engine.removeSystemAuthorization() }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            } else {
-                                Button(l.allowRuleButton) {
-                                    Task { await engine.authorizeSystemSwitching() }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.05))
-                    .cornerRadius(10)
+                    .padding(.horizontal, 4)
                 }
+                .padding(.bottom, 8)
             }
         }
         .padding(14)
     }
 
+    private func hint(_ text: String, warning: Bool = false) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundColor(warning ? .orange : .secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func homeNetwork(_ l: L10n) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(l.t("Home Wi-Fi", "Домашній Wi-Fi"))
-                .font(.system(size: 12, weight: .semibold))
+        let home = engine.settings.homeWiFiSSID
+        let changed = !homeSSIDInput.utf8.elementsEqual(home.utf8)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(l.t("Primary Wi-Fi", "Основная сеть Wi-Fi"))
+                    .fontWeight(.semibold)
+                Spacer(minLength: 0)
+                if !engine.canReturnHome {
+                    Button(l.t("Use current Wi-Fi", "Использовать текущую")) {
+                        if let ssid = engine.hotspot.currentSSID() ?? engine.channels.first(where: { $0.kind == .wifi })?.ssid,
+                           !ssid.isEmpty {
+                            homeSSIDInput = ssid
+                            saveHomeSSID()
+                        } else if !engine.isWiFiLocationAuthorized {
+                            engine.requestWiFiLocationAccess()
+                        } else {
+                            engine.checkBackups()
+                        }
+                    }
+                    .disabled(engine.isSwitching)
+                }
+            }
 
             HStack(spacing: 6) {
-                TextField(l.homeWiFiPlaceholder, text: $homeSSIDInput)
+                TextField(l.t("Network name", "Название сети"), text: $homeSSIDInput)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12))
-                    .accessibilityLabel(l.homeWiFiLabel)
+                    .accessibilityLabel(l.t("Primary Wi-Fi name", "Название основной сети"))
                     .onSubmit { saveHomeSSID() }
 
                 Button(l.saveButton) { saveHomeSSID() }
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(homeSSIDInput == engine.settings.homeWiFiSSID || homeSSIDInput.utf8.count > 32)
+                    .disabled(!changed || !validHomeInput || engine.isSwitching)
             }
-            .onChange(of: engine.settings.homeWiFiSSID) { homeSSIDInput = $0 }
+            .onChange(of: home) { homeSSIDInput = $0 }
 
-            if homeSSIDInput.utf8.count > 32 {
-                Text(l.t("Wi-Fi names cannot exceed 32 bytes.", "Назва Wi-Fi не може перевищувати 32 байти."))
-                    .foregroundColor(.orange).font(.caption)
+            if !validHomeInput {
+                hint(l.t("Use a Wi-Fi name of up to 32 bytes, different from the backup.",
+                         "Укажи название до 32 байт, которое отличается от запасной сети."), warning: true)
             }
-
-            if !engine.canReturnHome {
-                Button(l.t("Use current Wi-Fi", "Вибрати поточний Wi-Fi")) {
-                    if let ssid = engine.hotspot.currentSSID() ?? engine.channels.first(where: { $0.kind == .wifi })?.ssid,
-                       !ssid.isEmpty {
-                        homeSSIDInput = ssid
-                        saveHomeSSID()
-                    } else if !engine.isWiFiLocationAuthorized {
-                        engine.requestWiFiLocationAccess()
-                    } else {
-                        engine.checkBackups()
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
             if #available(macOS 14, *), !engine.isWiFiLocationAuthorized {
-                Text(l.t("Allow Location access so LinkPulse can read the Wi-Fi name. For USB only, you can mark the Wi-Fi interface with the home icon instead.",
-                         "Дозвольте геолокацію для читання назви Wi-Fi. Для USB можна позначити інтерфейс Wi-Fi значком будинку."))
-                    .font(.system(size: 11)).foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(l.allowWiFiLocationButton) { engine.requestWiFiLocationAccess() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                hint(l.t("macOS requires Location access to identify Wi-Fi networks.",
+                         "Чтобы узнать название Wi-Fi, macOS требует доступ к геолокации."))
+                Button(l.t("Allow Location access", "Разрешить геолокацию")) {
+                    engine.requestWiFiLocationAccess()
+                }
             }
         }
     }
 
+    private var validHomeInput: Bool {
+        let config = engine.settings.wireless
+        return homeSSIDInput.isEmpty || (HotspotDevice.validSavedName(homeSSIDInput) &&
+            (engine.settings.backupMode == .device || config.deviceName != homeSSIDInput))
+    }
+
     private func saveHomeSSID() {
-        // Spaces can be significant in a Wi-Fi name.
-        guard homeSSIDInput.utf8.count <= 32 else { return }
+        guard validHomeInput, !engine.isSwitching else { return }
         engine.settings.homeWiFiSSID = homeSSIDInput
+    }
+
+    private var selectedBackupMode: Binding<BackupMode> {
+        Binding(get: { engine.settings.backupMode }, set: { mode in
+            var next = engine.settings
+            next.backupMode = mode
+            next.wireless.enabled = mode != .device
+            engine.settings = next
+        })
+    }
+
+    private func backupChoice(_ l: L10n) -> some View {
+        let mode = engine.settings.backupMode
+        let title = l.t("Backup connection", "Резервный канал")
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(title).fontWeight(.semibold)
+            Picker(title, selection: selectedBackupMode) {
+                Text("Wi-Fi").tag(BackupMode.wifi)
+                Text(l.t("Device", "Устройство")).tag(BackupMode.device)
+                Text("USB → Wi-Fi").tag(BackupMode.automatic)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .disabled(engine.isSwitching)
+
+            if mode == .device { devicePicker(l) }
+            if mode != .wifi && !engine.isAuthorized {
+                HStack(spacing: 8) {
+                    hint(l.t("Until revoked, your account can change network order and the default route without a password.",
+                             "До отмены разрешения твоя учётная запись сможет без пароля менять порядок сетей и основной маршрут."))
+                    Button(mode == .automatic
+                           ? l.t("Allow USB…", "Разрешить USB…")
+                           : l.t("Allow switching…", "Разрешить…")) {
+                        Task { await engine.authorizeSystemSwitching() }
+                    }
+                    .disabled(engine.isSwitching)
+                    .fixedSize()
+                }
+            }
+        }
+    }
+
+    private func devicePicker(_ l: L10n) -> some View {
+        let selected = engine.settings.backupDevice
+        var seen: Set<String> = ["usb:iphone", "usb:android"]
+        let choices = engine.channels.filter { ch in
+            !ch.isHomeWiFi && !(ch.kind == .wifi && ch.ssid == engine.settings.homeWiFiSSID) &&
+                seen.insert(ch.policyKey).inserted
+        }
+        let missing = !seen.contains(selected)
+        let display = selected.split(separator: ":", maxSplits: 1).last.map(String.init) ?? selected
+        return Picker(l.t("Backup device", "Резервное устройство"),
+                      selection: $engine.settings.backupDevice) {
+            Text("iPhone USB").tag("usb:iphone")
+            Text("Android USB").tag("usb:android")
+            if missing {
+                Text(display + l.t(" · Disconnected", " · Отключено")).tag(selected)
+            }
+            ForEach(choices, id: \.policyKey) { channel in
+                Text(channel.displayName + " · " + channel.interfaceName).tag(channel.policyKey)
+            }
+        }
+        .labelsHidden()
+        .lineLimit(1)
+        .frame(maxWidth: .infinity)
+        .disabled(engine.isSwitching)
+    }
+
+    private func secondarySettings(_ l: L10n) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker(l.t("Switching", "Выбор сети"), selection: $engine.settings.routingPolicy) {
+                Text(l.t("Prefer primary Wi-Fi", "Основная сеть Wi-Fi")).tag(RoutingPolicy.preferHome)
+                Text(l.t("Best quality", "Лучшее качество")).tag(RoutingPolicy.bestQuality)
+                Text(l.t("Failover only", "Только при сбое")).tag(RoutingPolicy.failoverOnly)
+            }
+            .controlSize(.small)
+            if engine.settings.backupMode != .wifi && engine.isAuthorized {
+                Button(l.t("Revoke switching permission", "Отменить разрешение на переключение")) {
+                    Task { await engine.removeSystemAuthorization() }
+                }
+                .disabled(engine.isSwitching)
+                .controlSize(.small)
+            }
+            if engine.settings.backupMode != .device {
+                Stepper(l.t("Recheck primary Wi-Fi every \(engine.settings.wireless.retryMinutes) min",
+                            "Проверять основную сеть каждые \(engine.settings.wireless.retryMinutes) мин"),
+                        value: $engine.settings.wireless.retryMinutes, in: 1...60)
+                hint(l.t("Rechecks briefly disconnect backup Wi-Fi.",
+                         "При проверке связь по запасной сети ненадолго прервётся."))
+            }
+            // Test payload size
+            VStack(alignment: .leading, spacing: 5) {
+                Text(l.t("Download test size", "Объём скачивания за тест"))
+                    .font(.system(size: 12, weight: .semibold))
+
+                Picker("", selection: Binding(
+                    get: { engine.settings.speedtestSizeKB },
+                    set: { engine.settings.speedtestSizeKB = $0 }
+                )) {
+                    Text(l.sizeKB(256)).tag(256)
+                    Text(l.sizeKB(512)).tag(512)
+                    Text(l.sizeKB(1024)).tag(1024)
+                    Text(l.sizeKB(2048)).tag(2048)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            Text(l.t("Each test also sends up to 256 KiB of sample data. Daily limits include both directions.",
+                     "При каждом тесте Mac отправляет ещё до 256 КиБ пробных данных. Суточный лимит учитывает оба направления."))
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Picker(l.t("Menu bar", "В строке меню"), selection: $engine.settings.menuMetric) {
+                Text(l.t("Speed or ping", "Скорость или пинг")).tag(MenuMetric.automatic)
+                Text(l.chartScore).tag(MenuMetric.score)
+                Text(l.chartPing).tag(MenuMetric.latency)
+                Text(l.t("Speed + ping", "Скорость и пинг")).tag(MenuMetric.combined)
+                Text(l.t("Connection", "Подключение")).tag(MenuMetric.connection)
+                Text(l.t("Dot only", "Только точка")).tag(MenuMetric.minimal)
+            }.controlSize(.small)
+            if engine.settings.menuMetric != .minimal && engine.settings.menuMetric != .connection {
+                Toggle(l.t("Hide connection name", "Скрыть название сети"), isOn: $engine.settings.compactMenuBar)
+                    .font(.system(size: 11.5))
+            }
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.05))
+        .cornerRadius(10)
+    }
+
+    @ViewBuilder private func networkSettings(_ l: L10n) -> some View {
+        // Presets
+        VStack(alignment: .leading, spacing: 6) {
+            Text(l.presetsHeader)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(.secondary)
+
+            HStack(spacing: 6) {
+                presetButton(.eco, title: l.presetTitle(.eco), subtitle: l.presetEcoSub)
+                presetButton(.balanced, title: l.presetTitle(.balanced), subtitle: l.presetBalancedSub)
+                presetButton(.max, title: l.presetTitle(.max), subtitle: l.presetMaxSub)
+            }
+        }
+
+        if #available(macOS 13, *) {
+            LoginOption(l: l)
+        }
+        linkOptions(l)
+        DiagnosticSettings(engine: engine, l: l)
+
+        // Advanced settings
+        VStack(alignment: .leading, spacing: 10) {
+            Text(l.advancedHeader)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(.secondary)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(l.primaryCheckIntervalLabel)
+                    .font(.system(size: 12, weight: .semibold))
+
+                Picker("", selection: Binding(
+                    get: { engine.settings.pingIntervalSec },
+                    set: { engine.settings.pingIntervalSec = $0 }
+                )) {
+                    Text(l.secFull(3)).tag(3)
+                    Text(l.secFull(5)).tag(5)
+                    Text(l.secFull(10)).tag(10)
+                    Text(l.secFull(15)).tag(15)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Toggle(l.adaptiveBackupLabel, isOn: Binding(
+                    get: { engine.settings.adaptiveBackupProbing },
+                    set: { engine.settings.adaptiveBackupProbing = $0 }
+                ))
+                .font(.system(size: 11.5, weight: .medium))
+
+                Text(l.adaptiveBackupDesc)
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(l.packetsPerPingLabel)
+                    .font(.system(size: 12, weight: .semibold))
+
+                Picker("", selection: Binding(
+                    get: { engine.settings.pingPacketCount },
+                    set: { engine.settings.pingPacketCount = $0 }
+                )) {
+                    Text(l.packetsShort(2)).tag(2)
+                    Text(l.packetsShort(4)).tag(4)
+                    Text(l.packetsShort(6)).tag(6)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(l.pingHostLabel)
+                    .font(.system(size: 12, weight: .semibold))
+
+                HStack(spacing: 6) {
+                    Button("1.1.1.1") {
+                        pingHostInput = "1.1.1.1"
+                        engine.settings.pingTargetHost = "1.1.1.1"
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button("8.8.8.8") {
+                        pingHostInput = "8.8.8.8"
+                        engine.settings.pingTargetHost = "8.8.8.8"
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    TextField("1.1.1.1", text: $pingHostInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+
+                    Button(l.okButton) {
+                        let trimmed = pingHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        engine.settings.pingTargetHost = trimmed.isEmpty ? "1.1.1.1" : trimmed
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(l.lossThresholdLabel)
+                        .font(.system(size: 11.5))
+                    Spacer()
+                    Text("\(Int(engine.settings.emergencyLossThresholdPct))%")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { engine.settings.emergencyLossThresholdPct },
+                        set: { engine.settings.emergencyLossThresholdPct = $0 }
+                    ),
+                    in: 10...50,
+                    step: 5
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(l.cooldownLabel)
+                    .font(.system(size: 12, weight: .semibold))
+
+                Picker("", selection: Binding(
+                    get: { Int(engine.settings.antiFlapCooldownSec) },
+                    set: { engine.settings.antiFlapCooldownSec = TimeInterval($0) }
+                )) {
+                    Text(l.secShort(15)).tag(15)
+                    Text(l.secShort(30)).tag(30)
+                    Text(l.secShort(45)).tag(45)
+                    Text(l.secShort(60)).tag(60)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            Button(l.resetDefaultsButton) {
+                engine.resetSettingsToDefault()
+                pingHostInput = engine.settings.pingTargetHost
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.05))
+        .cornerRadius(10)
+
     }
 
     private func linkOptions(_ l: L10n) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(l.t("Connections", "Підключення")).font(.headline)
+            Text(l.t("Connections", "Подключения")).font(.headline)
             ForEach(engine.channels) { ch in
                 let policy = Binding<LinkPolicy>(
                     get: { engine.linkPolicy(for: ch) },
@@ -389,16 +436,16 @@ public struct SettingsView: View {
                 )
                 DisclosureGroup {
                     VStack(alignment: .leading, spacing: 7) {
-                        Toggle(l.t("Allow automatic selection", "Дозволити автовибір"), isOn: policy.allowAutomatic)
-                        Stepper(l.t("Failover priority", "Пріоритет резерву") + " · \(policy.wrappedValue.priority)",
+                        Toggle(l.t("Allow automatic selection", "Выбирать автоматически"), isOn: policy.allowAutomatic)
+                        Stepper(l.t("Failover priority", "Приоритет резерва") + " · \(policy.wrappedValue.priority)",
                                 value: policy.priority, in: 0...10)
-                        Toggle(l.t("Scheduled speed tests", "Тести швидкості за розкладом"), isOn: policy.automaticTests)
-                        Picker(l.t("Daily test limit", "Ліміт тестів на день"), selection: policy.dailyMiB) {
-                            Text(l.t("Unlimited", "Без обмежень")).tag(0)
+                        Toggle(l.t("Scheduled speed tests", "Проверять скорость по расписанию"), isOn: policy.automaticTests)
+                        Picker(l.t("Daily test limit", "Трафик тестов за день"), selection: policy.dailyMiB) {
+                            Text(l.t("Unlimited", "Без ограничений")).tag(0)
                             ForEach([5, 10, 20, 50, 100, 250], id: \.self) { Text("\($0) MiB").tag($0) }
                         }
                         Text(l.t("Higher priority wins in an outage. Manual tests bypass the limit.",
-                                 "Вищий пріоритет має перевагу при збої. Ручні тести ігнорують ліміт."))
+                                 "При сбое выбирается сеть с наибольшим приоритетом. Для ручных тестов лимит не действует."))
                             .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                     }.padding(.vertical, 6)
                 } label: {
@@ -442,7 +489,7 @@ private struct LoginOption: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Toggle(l.t("Open at login", "Запускати при вході"), isOn: Binding(
+            Toggle(l.t("Open at login", "Запускать при входе"), isOn: Binding(
                 get: { status == .enabled || status == .requiresApproval },
                 set: { enabled in
                     do {
@@ -454,7 +501,7 @@ private struct LoginOption: View {
                 }
             ))
             if status == .requiresApproval {
-                Button(l.t("Review Login Items", "Переглянути об’єкти входу")) {
+                Button(l.t("Review Login Items", "Открыть настройки входа")) {
                     SMAppService.openSystemSettingsLoginItems()
                 }
             }

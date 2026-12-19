@@ -12,8 +12,8 @@ public enum HopRole: String, Equatable {
         case .router: return l.t("Router", "Роутер")
         case .isp: return l.t("ISP", "Провайдер")
         case .transit: return l.t("Transit", "Транзит")
-        case .target: return l.t("Target", "Ціль")
-        case .unknown: return l.t("Hop", "Вузол")
+        case .target: return l.t("Target", "Цель")
+        case .unknown: return l.t("Hop", "Узел")
         }
     }
 }
@@ -93,55 +93,55 @@ public struct RouteDiagnosis: Equatable {
     public func headline(_ l: L10n) -> String {
         switch bottleneck {
         case .healthy:
-            return l.t("Route looks healthy", "Маршрут стабільний")
+            return l.t("Route looks healthy", "Маршрут в порядке")
         case .router(let hop, _):
-            return l.t("Issue at your router / local network (Hop \(hop))", "Проблема на роутері або в локальній мережі (хоп \(hop))")
+            return l.t("Issue at your router / local network (Hop \(hop))", "Проблема на роутере или в локальной сети (узел \(hop))")
         case .isp(let hop, _):
-            return l.t("Issue at your ISP (Hop \(hop))", "Проблема на боці провайдера (хоп \(hop))")
+            return l.t("Issue at your ISP (Hop \(hop))", "Проблема у провайдера (узел \(hop))")
         case .transit(let hop, _):
-            return l.t("Issue in upstream transit (Hop \(hop))", "Проблема на магістралі / транзиті (хоп \(hop))")
+            return l.t("Issue in upstream transit (Hop \(hop))", "Проблема на магистрали (узел \(hop))")
         case .target(let ip):
-            return l.t("Destination \(ip) is dropping or slowing replies", "Ціль \(ip) втрачає пакети або затримує відповіді")
+            return l.t("Destination \(ip) is dropping or slowing replies", "Узел \(ip) теряет пакеты или отвечает с задержкой")
         case .noRoute:
-            return l.t("No route or all hops unreachable", "Немає маршруту або всі вузли недоступні")
+            return l.t("No route or all hops unreachable", "Нет маршрута или все узлы недоступны")
         }
     }
 
     public func detail(_ l: L10n) -> String {
         switch bottleneck {
         case .healthy:
-            return l.t("No propagating packet loss or severe latency spikes along the path.", "Наскрізних втрат пакетів або різких стрибків затримки не виявлено.")
+            return l.t("No propagating packet loss or severe latency spikes along the path.", "По пути нет устойчивых потерь пакетов и резких скачков задержки.")
         case .router(_, let ip):
             let host = ip ?? "*"
             if let loss = lossPct, loss >= 99.9 {
-                return l.t("Packets stop at \(host). Check Wi-Fi signal, cable, or reboot your router.", "Пакети зупиняються на \(host). Перевірте сигнал Wi-Fi, кабель або перезавантажте роутер.")
+                return l.t("Packets stop at \(host). Check Wi-Fi signal, cable, or reboot your router.", "Пакеты не проходят дальше \(host). Проверьте сигнал Wi-Fi и кабель или перезагрузите роутер.")
             }
             if let loss = lossPct, loss >= 5 {
-                return l.t("\(Int(loss.rounded()))% packet loss starts at \(host) and continues downstream.", "Втрата \(Int(loss.rounded()))% пакетів починається на \(host) і триває далі.")
+                return l.t("\(Int(loss.rounded()))% packet loss starts at \(host) and continues downstream.", "Начиная с узла \(host) теряется \(Int(loss.rounded()))% пакетов.")
             }
-            return l.t("High delay or jitter starts at local gateway \(host).", "Висока затримка або джитер починаються на локальному шлюзі \(host).")
+            return l.t("High delay or jitter starts at local gateway \(host).", "Задержка или её колебания растут с локального шлюза \(host).")
         case .isp(_, let ip):
             let host = ip ?? "*"
             if let loss = lossPct, loss >= 99.9 {
-                return l.t("Traffic reaches your router but fails at ISP hop \(host).", "Трафік доходить до роутера, але обривається на вузлі провайдера \(host).")
+                return l.t("Traffic reaches your router but fails at ISP hop \(host).", "Пакеты доходят до роутера, но теряются на узле провайдера \(host).")
             }
             if let loss = lossPct, loss >= 5 {
-                return l.t("\(Int(loss.rounded()))% loss begins at ISP hop \(host) and propagates to target.", "Втрата \(Int(loss.rounded()))% починається на вузлі провайдера \(host) і йде до цілі.")
+                return l.t("\(Int(loss.rounded()))% loss begins at ISP hop \(host) and propagates to target.", "От узла провайдера \(host) до цели теряется \(Int(loss.rounded()))% пакетов.")
             }
-            return l.t("Latency spike begins at ISP hop \(host).", "Стрибок затримки починається на вузлі провайдера \(host).")
+            return l.t("Latency spike begins at ISP hop \(host).", "На узле провайдера \(host) резко растёт задержка.")
         case .transit(_, let ip):
             let host = ip ?? "*"
             if let loss = lossPct, loss >= 5 {
-                return l.t("Router and ISP hops are clean; \(Int(loss.rounded()))% loss starts at \(host).", "Роутер і провайдер стабільні; втрата \(Int(loss.rounded()))% починається на \(host).")
+                return l.t("Router and ISP hops are clean; \(Int(loss.rounded()))% loss starts at \(host).", "Роутер и сеть провайдера в порядке. С узла \(host) теряется \(Int(loss.rounded()))% пакетов.")
             }
-            return l.t("Router and ISP hops are clean; delay increases at upstream \(host).", "Роутер і провайдер стабільні; затримка зростає на магістралі \(host).")
+            return l.t("Router and ISP hops are clean; delay increases at upstream \(host).", "Роутер и сеть провайдера в порядке. Начиная с узла \(host) растёт задержка.")
         case .target(let ip):
             if let loss = lossPct, loss >= 5 {
-                return l.t("Intermediate hops are clean; only \(ip) shows \(Int(loss.rounded()))% loss.", "Проміжні вузли стабільні; лише ціль \(ip) має \(Int(loss.rounded()))% втрат.")
+                return l.t("Intermediate hops are clean; only \(ip) shows \(Int(loss.rounded()))% loss.", "Промежуточные узлы в порядке. Потери \(Int(loss.rounded()))% наблюдаются только на \(ip).")
             }
-            return l.t("Intermediate hops are clean; delay increases at destination \(ip).", "Проміжні вузли стабільні; затримка зростає на самій цілі \(ip).")
+            return l.t("Intermediate hops are clean; delay increases at destination \(ip).", "Промежуточные узлы в порядке. Задержка растёт только на \(ip).")
         case .noRoute:
-            return l.t("Check that this interface is connected and has an active gateway.", "Перевірте, що інтерфейс підключений і має активний шлюз.")
+            return l.t("Check that this interface is connected and has an active gateway.", "Проверьте подключение и доступность шлюза.")
         }
     }
 }
@@ -468,7 +468,7 @@ public final class RouteTraceController: ObservableObject {
             guard let self = self else { return }
             guard let targetIP = await RouteTracer.resolveIPv4(cleanHost) else {
                 if !Task.isCancelled {
-                    self.phase = .failed(l10n.t("Could not resolve \(cleanHost)", "Не вдалося визначити IP для \(cleanHost)"))
+                    self.phase = .failed(l10n.t("Could not resolve \(cleanHost)", "Не удалось определить IP-адрес для \(cleanHost)"))
                     self.isRunning = false
                 }
                 return

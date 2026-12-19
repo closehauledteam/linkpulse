@@ -8,11 +8,21 @@ import ObjectiveC
 struct HotspotDevice: Identifiable, Hashable {
     let id: String
     let name: String
+
+    // This selection names a saved Wi-Fi network, not an Apple device.
+    static let savedNetworkID = "linkpulse:saved-wifi:v1"
+    static func validSavedName(_ name: String) -> Bool {
+        let visible = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (1...32).contains(name.utf8.count) && !visible.isEmpty &&
+            visible.lowercased() != "<redacted>" && !name.hasPrefix("-") &&
+            !name.unicodeScalars.contains { $0.properties.generalCategory == .control ||
+                CharacterSet.newlines.contains($0) }
+    }
 }
 
 enum HotspotFailure: LocalizedError {
     case unavailable, noDevice, timeout, wake, busy, location, radio, changed, unknownHome
-    case noNetwork, security, association, verification
+    case unknownPhone, sameNetwork, scan, noNetwork, security, instantSecurity, association, verification
 
     var errorDescription: String? {
         switch self {
@@ -25,10 +35,37 @@ enum HotspotFailure: LocalizedError {
         case .radio: return "Turn on Wi-Fi on this Mac."
         case .changed: return "The active Wi-Fi network changed during the request."
         case .unknownHome: return "Join and save your home Wi-Fi in macOS first."
-        case .noNetwork: return "The requested Wi-Fi network is out of range or could not be scanned."
-        case .security: return "Use WPA2/3 at home and WPA3 on iPhone. Disable Maximize Compatibility."
+        case .unknownPhone: return "Join and save the backup Wi-Fi network once in macOS."
+        case .sameNetwork: return "Choose different primary and backup networks."
+        case .scan: return "macOS could not scan for Wi-Fi networks."
+        case .noNetwork: return "The Wi-Fi network is out of range."
+        case .security: return "Use a network secured with WPA2 or WPA3 Personal."
+        case .instantSecurity: return "Instant Hotspot requires WPA3. Disable Maximize Compatibility."
         case .association: return "macOS could not join the selected network."
         case .verification: return "The requested Wi-Fi association could not be verified."
+        }
+    }
+
+    func message(_ l: L10n) -> String {
+        guard l.lang == .ru else { return localizedDescription }
+        switch self {
+        case .unavailable: return "Instant Hotspot недоступен. Выбери сеть Wi-Fi по имени."
+        case .noDevice: return "iPhone не найден. Проверь Bluetooth и Аккаунт Apple."
+        case .timeout: return "iPhone не ответил вовремя."
+        case .wake: return "Проверь, включён ли режим модема на iPhone."
+        case .busy: return "Уже идёт переключение сети."
+        case .location: return "Чтобы распознавать сети Wi-Fi, нужен доступ к геолокации."
+        case .radio: return "Включи Wi-Fi на Mac."
+        case .changed: return "Сеть изменилась во время проверки."
+        case .unknownHome: return "Сначала сохрани основную сеть Wi-Fi на Mac."
+        case .unknownPhone: return "Сначала сохрани резервную сеть Wi-Fi на Mac."
+        case .sameNetwork: return "Выбери разные сети для основного и резервного подключения."
+        case .scan: return "Не удалось выполнить поиск сетей Wi-Fi."
+        case .noNetwork: return "Mac не видит эту сеть Wi-Fi."
+        case .security: return "Нужна сеть с защитой WPA2 или WPA3 Personal."
+        case .instantSecurity: return "Для Instant Hotspot нужен WPA3. Выключи «Максимальную совместимость»."
+        case .association: return "Mac не смог подключиться к выбранной сети."
+        case .verification: return "Не удалось подтвердить подключение к интернету."
         }
     }
 }
@@ -100,7 +137,7 @@ enum SharingBridge {
         case let bytes as Data: id = bytes.base64EncodedString()
         default: return nil
         }
-        return id.isEmpty ? nil : HotspotDevice(id: id, name: name)
+        return id.isEmpty || id == HotspotDevice.savedNetworkID ? nil : HotspotDevice(id: id, name: name)
     }
 }
 
@@ -213,8 +250,21 @@ final class InstantHotspot: NSObject, ObservableObject {
         try await performJoin { try await self.wake(id) }
     }
 
+    func joinSavedPhone(ssid: String) async throws -> String {
+        guard HotspotDevice.validSavedName(ssid) else { throw HotspotFailure.unknownPhone }
+        return try await performJoin { .saved(ssid, .unknownPhone) }
+    }
+
+    // This checks readiness only. It never requests access or joins a network.
+    static func checkBackup(home: String, backup: String) async throws {
+        try Task.checkCancellation()
+        guard CLLocationManager().authorizationStatus == .authorizedAlways else { throw HotspotFailure.location }
+        try await RadioJoin.checkBackup(home: home, backup: backup)
+    }
+
     func joinHome(ssid: String) async throws {
-        _ = try await performJoin { .home(ssid) }
+        guard HotspotDevice.validSavedName(ssid) else { throw HotspotFailure.unknownHome }
+        _ = try await performJoin { .saved(ssid, .unknownHome) }
     }
 
     private func performJoin(_ choose: @escaping @MainActor () async throws -> RadioJoin) async throws -> String {
@@ -242,7 +292,7 @@ final class InstantHotspot: NSObject, ObservableObject {
 // preferences or diagnostic messages.
 private enum RadioJoin: Sendable {
     case phone(String, String)
-    case home(String)
+    case saved(String, HotspotFailure)
 
     static func validSSID(_ ssid: String) -> Bool {
         (1...32).contains(ssid.utf8.count) && !ssid.contains("\0")
@@ -256,37 +306,29 @@ private enum RadioJoin: Sendable {
         case .phone(let network, let passphrase):
             ssid = network
             key = passphrase
-        case .home(let network):
+        case .saved(let network, let missing):
             ssid = network
             key = nil
-            guard Self.validSSID(network), await Self.isSaved(network, on: wifi, interface: interface)
-                else { throw HotspotFailure.unknownHome }
+            guard try await Self.isSaved(network, on: wifi, interface: interface) else { throw missing }
         }
         let bytes = Data(ssid.utf8)
-        var target: CWNetwork?
-        var refused = false
-        for index in 0..<(key == nil ? 1 : 3) {
-            if index > 0 { try await Task.sleep(nanoseconds: 1_000_000_000) }
-            try Task.checkCancellation()
-            guard let results = try? wifi.scanForNetworks(withName: ssid, includeHidden: true) else { continue }
-            let matches = results.filter { $0.ssidData == bytes }
-            let allowed = matches.filter {
-                !$0.supportsSecurity(.none) && !$0.supportsSecurity(.WEP) &&
-                ($0.supportsSecurity(.wpa3Personal) || (key == nil && $0.supportsSecurity(.wpa2Personal)))
-            }
-            if !matches.isEmpty && allowed.count != matches.count { refused = true; continue }
-            if let best = allowed.max(by: { $0.rssiValue < $1.rssiValue }) { target = best; break }
-        }
-        guard let target else { throw refused ? HotspotFailure.security : HotspotFailure.noNetwork }
+        let target = try await Self.scan(ssid, on: wifi, instant: key != nil, attempts: key == nil ? 2 : 3)
         try Task.checkCancellation()
         guard wifi.powerOn() else { throw HotspotFailure.radio }
-        if let current = wifi.ssidData(), current != previous && current != bytes { throw HotspotFailure.changed }
+        let current = wifi.ssidData()
+        guard current == previous || current == bytes else { throw HotspotFailure.changed }
         if let key {
             do { try wifi.associate(to: target, password: key) }
             catch { throw HotspotFailure.association }
         } else {
-            _ = await ShellRunner.run(executable: "/usr/sbin/networksetup",
-                                      arguments: ["-setairportnetwork", interface, ssid], timeout: 20)
+            // macOS resolves the saved password itself. Do not query Keychain
+            // or put credentials in the arguments of a subprocess.
+            let result = await ShellRunner.run(executable: "/usr/sbin/networksetup",
+                                               arguments: ["-setairportnetwork", interface, ssid], timeout: 20)
+            if result.exitCode != 0 && wifi.ssidData() != bytes {
+                try Task.checkCancellation()
+                throw HotspotFailure.association
+            }
         }
         // The helper's exit status alone is not evidence that the join succeeded.
         for _ in 0..<20 {
@@ -294,15 +336,15 @@ private enum RadioJoin: Sendable {
                 let security = wifi.security()
                 let expected = target.bssid?.lowercased()
                 let observed = wifi.bssid()?.lowercased()
-                if key != nil, let expected, let observed, expected != observed { throw HotspotFailure.verification }
                 if security == .wpa3Personal ||
                     (key == nil && (security == .wpa2Personal || security == .wpa3Transition)) {
+                    if key != nil, let expected, let observed, expected != observed { throw HotspotFailure.verification }
                     try Task.checkCancellation()
                     return ssid
                 }
                 if security != .unknown {
-                    if key != nil && observed != nil && expected == observed { wifi.disassociate() }
-                    throw HotspotFailure.security
+                    if previous != bytes && wifi.ssidData() == bytes { wifi.disassociate() }
+                    throw key == nil ? HotspotFailure.security : HotspotFailure.instantSecurity
                 }
             }
             try await Task.sleep(nanoseconds: 250_000_000)
@@ -310,13 +352,64 @@ private enum RadioJoin: Sendable {
         throw HotspotFailure.verification
     }
 
-    private static func isSaved(_ ssid: String, on wifi: CWInterface, interface: String) async -> Bool {
-        let profiles = wifi.configuration()?.networkProfiles.array as? [CWNetworkProfile] ?? []
-        if profiles.contains(where: { $0.ssidData == Data(ssid.utf8) }) { return true }
+    // CoreWLAN scans are synchronous. Keep the whole check off the main actor,
+    // including the preferred network lookup. No CWNetwork leaves this task.
+    #if compiler(>=6.2)
+    @concurrent
+    #endif
+    static func checkBackup(home: String, backup: String) async throws {
+        try Task.checkCancellation()
+        guard HotspotDevice.validSavedName(home) else { throw HotspotFailure.unknownHome }
+        guard HotspotDevice.validSavedName(backup) else { throw HotspotFailure.unknownPhone }
+        guard home != backup else { throw HotspotFailure.sameNetwork }
+        guard let wifi = CWWiFiClient.shared().interface(), wifi.powerOn(),
+              let name = wifi.interfaceName else { throw HotspotFailure.radio }
+        guard try await isSaved(home, on: wifi, interface: name) else { throw HotspotFailure.unknownHome }
+        guard try await isSaved(backup, on: wifi, interface: name) else { throw HotspotFailure.unknownPhone }
+        _ = try await scan(backup, on: wifi, instant: false, attempts: 1)
+    }
+
+    private static func scan(_ ssid: String, on wifi: CWInterface, instant: Bool,
+                             attempts: Int) async throws -> CWNetwork {
+        let bytes = Data(ssid.utf8)
+        var failure = HotspotFailure.scan
+        for index in 0..<attempts {
+            if index > 0 { try await Task.sleep(nanoseconds: 1_000_000_000) }
+            try Task.checkCancellation()
+            let results = try? wifi.scanForNetworks(withName: ssid, includeHidden: true)
+            try Task.checkCancellation()
+            guard wifi.powerOn() else { throw HotspotFailure.radio }
+            guard let results else { continue }
+            let matches = results.filter { $0.ssidData == bytes }
+            guard !matches.isEmpty else { failure = .noNetwork; continue }
+            // networksetup selects by SSID. Refuse ambiguous scans even when
+            // the strongest signal belongs to a protected access point.
+            guard matches.allSatisfy({
+                !$0.supportsSecurity(.none) && !$0.supportsSecurity(.WEP) &&
+                ($0.supportsSecurity(.wpa3Personal) || (!instant &&
+                    ($0.supportsSecurity(.wpa2Personal) || $0.supportsSecurity(.wpa3Transition))))
+            }) else { throw instant ? HotspotFailure.instantSecurity : HotspotFailure.security }
+            if let best = matches.max(by: { $0.rssiValue < $1.rssiValue }) { return best }
+        }
+        throw failure
+    }
+
+    private static func isSaved(_ ssid: String, on wifi: CWInterface, interface: String) async throws -> Bool {
+        let bytes = Data(ssid.utf8)
+        let profiles = wifi.configuration()?.networkProfiles.compactMap { $0 as? CWNetworkProfile } ?? []
+        let matches = profiles.filter { ($0.ssidData ?? $0.ssid.map { Data($0.utf8) }) == bytes }
+        if !matches.isEmpty {
+            guard matches.allSatisfy({ $0.security != .none && $0.security != .WEP &&
+                                       $0.security != .dynamicWEP }) else { throw HotspotFailure.security }
+            return true
+        }
+        // Some macOS releases omit profiles from CoreWLAN. Only accept an
+        // exact, indented entry, never a partial match or a diagnostic line.
         let list = await ShellRunner.run(executable: "/usr/sbin/networksetup",
                                          arguments: ["-listpreferredwirelessnetworks", interface], timeout: 5)
-        return list.exitCode == 0 && list.stdout.split(separator: "\n").contains {
-            $0.utf8.elementsEqual(("\t" + ssid).utf8)
+        try Task.checkCancellation()
+        return !list.timedOut && list.exitCode == 0 && list.stdout.split(whereSeparator: \.isNewline).contains {
+            $0.utf8.elementsEqual(("\t" + ssid).utf8) || $0.utf8.elementsEqual(("    " + ssid).utf8)
         }
     }
 }

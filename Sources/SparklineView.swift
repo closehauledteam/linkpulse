@@ -54,9 +54,9 @@ struct ChartWindow {
 
     func label(_ index: Int, _ l: L10n) -> String {
         let ago = seconds * (divisions - index) / divisions
-        if ago == 0 { return l.t("Now", "Зараз") }
-        if ago % 3600 == 0 { return "−\(ago / 3600)" + l.t("h", " год") }
-        return "−\(ago / 60)" + l.t("m", " хв")
+        if ago == 0 { return l.t("Now", "Сейчас") }
+        if ago % 3600 == 0 { return "−\(ago / 3600)" + l.t("h", "ч") }
+        return "−\(ago / 60)" + l.t("m", "мин")
     }
 }
 
@@ -359,7 +359,7 @@ public struct SparklineView: View {
                 Text("\(l10n.chartMin): \(formatWithUnit(minVal))")
                 Spacer()
                 Text("┄ \(l10n.chartAvg): \(formatWithUnit(avgVal))")
-                    .help(l10n.t("Dashed line shows the average", "Пунктирна лінія показує середнє значення"))
+                    .help(l10n.t("Dashed line shows the average", "Пунктир показывает среднее"))
                 Spacer()
                 Text("\(l10n.chartMax): \(formatWithUnit(maxVal))")
             }

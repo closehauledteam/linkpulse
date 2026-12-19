@@ -51,9 +51,18 @@ public struct FailoverDecisionOutput: Equatable {
 public final class FailoverEngine: ObservableObject {
     let hotspot = InstantHotspot()
     private var injectedRadio: HotspotRouting?
+    private var testRoute: (@MainActor (NetworkChannel) async -> SwitchOutcome)?
+    private var testHint: ((String) -> Void)?
     private var radio: HotspotRouting { injectedRadio ?? hotspot }
     private var clock: () -> Date = Date.init
     @Published private(set) var wirelessStatus = ""
+    @Published private(set) var backupPrompt: String?
+    @Published private(set) var trialMessage: String?
+    enum WiFiCheck: Equatable { case pending, visible, failed(HotspotFailure) }
+    @Published private(set) var wifiCheck = WiFiCheck.pending
+    private var scanTask: Task<Void, Never>?
+    private var nextScan = Date.distantPast
+    private var lastBackupPromptAt: Date?
     @Published private var radioSession: WirelessSession?
     private var wirelessTask: Task<Void, Never>?
     private var wirelessCooldown = Date.distantPast
@@ -74,16 +83,25 @@ public final class FailoverEngine: ObservableObject {
                 oldValue.links != settings.links || oldValue.manualHomeInterfaces != settings.manualHomeInterfaces {
                 resetStreaks()
             }
-            if oldValue.limits != settings.limits || oldValue.homeWiFiSSID != settings.homeWiFiSSID ||
-                oldValue.routingPolicy != settings.routingPolicy || oldValue.wireless != settings.wireless ||
+            let changedBackup = oldValue.backupMode != settings.backupMode || oldValue.backupDevice != settings.backupDevice ||
+                oldValue.wireless != settings.wireless || oldValue.homeWiFiSSID != settings.homeWiFiSSID ||
+                oldValue.routingPolicy != settings.routingPolicy
+            if changedBackup || oldValue.limits != settings.limits ||
                 oldValue.speedtestIntervalSec != settings.speedtestIntervalSec || oldValue.links != settings.links {
                 resetEvidence()
                 wirelessTask?.cancel()
                 if radioSession?.matches(settings) == false { radioSession = nil }
             }
-            if oldValue.wireless.enabled != settings.wireless.enabled && injectedRadio == nil {
-                if settings.wireless.enabled && injectedRadio == nil { hotspot.start() }
-                else { hotspot.stop(); wirelessStatus = "" }
+            if changedBackup {
+                trialMessage = nil
+                wirelessStatus = ""
+                wirelessCooldown = .distantPast
+                resetBackupScan()
+                resetStreaks()
+            }
+            if oldValue.browseHotspots != settings.browseHotspots && injectedRadio == nil {
+                if settings.browseHotspots { hotspot.start() }
+                else { hotspot.stop() }
             }
             if oldValue.saveHistory && !settings.saveHistory { clearHistory() }
             if oldValue.speedtestIntervalSec != settings.speedtestIntervalSec {
@@ -91,6 +109,7 @@ public final class FailoverEngine: ObservableObject {
             }
             settingsStore.saveSettings(settings)
             applySettingsToChannels()
+            if changedBackup { refreshBackupScan() }
         }
     }
 
@@ -138,6 +157,7 @@ public final class FailoverEngine: ObservableObject {
         resetStreaks()
         if value {
             resetEvidence()
+            resetBackupScan()
             wirelessTask?.cancel()
             speedTask?.cancel()
         } else {
@@ -191,8 +211,12 @@ public final class FailoverEngine: ObservableObject {
     init(store: SettingsStore, prober: ChannelProbing,
          powerMode: @escaping () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled },
          radio: HotspotRouting? = nil, clock: @escaping () -> Date = Date.init,
+         testRoute: (@MainActor (NetworkChannel) async -> SwitchOutcome)? = nil,
+         testHint: ((String) -> Void)? = nil,
          discover: (@MainActor () async -> [DiscoveredInterface])? = nil) {
         self.injectedRadio = radio
+        self.testRoute = testRoute
+        self.testHint = testHint
         self.clock = clock
         self.settingsStore = store
         self.settings = store.loadSettings()
@@ -223,7 +247,7 @@ public final class FailoverEngine: ObservableObject {
 
     public func start() {
         stopped = false
-        if settings.wireless.enabled && injectedRadio == nil { hotspot.start() }
+        if settings.browseHotspots && injectedRadio == nil { hotspot.start() }
         archive = TelemetryStore(directory: Diagnostics.directory)
         Diagnostics.shared.start { [weak self] confirmed in
             Task { @MainActor in self?.previousCrash = confirmed }
@@ -254,7 +278,7 @@ public final class FailoverEngine: ObservableObject {
             let manager = self.switcher
             let permitted = await Task.detached { manager.refreshAuthorization() }.value
             if permitted, !(await manager.recover()) {
-                self.lastError = self.l10n.t("Network restoration pending", "Очікується відновлення мережі")
+                self.lastError = self.l10n.t("Network restoration pending", "Ожидается восстановление сети")
                 self.setMode(.paused)
             }
             self.isAuthorized = permitted
@@ -271,6 +295,7 @@ public final class FailoverEngine: ObservableObject {
     public func stop() {
         monitorTask?.cancel()
         stopped = true
+        resetBackupScan()
         wirelessTask?.cancel()
         hotspot.stop()
         speedTask?.cancel()
@@ -303,6 +328,7 @@ public final class FailoverEngine: ObservableObject {
 
     private func resetEvidence() {
         wirelessFailures = 0
+        clearBackupPrompt()
         for index in channels.indices { channels[index].transferEvidence = SpeedEvidence() }
     }
 
@@ -328,7 +354,7 @@ public final class FailoverEngine: ObservableObject {
         let ok = await switcher.installSudoersRule()
         if ok, !(await switcher.recover()) {
             setMode(.paused)
-            lastError = l10n.t("Network restoration pending", "Очікується відновлення мережі")
+            lastError = l10n.t("Network restoration pending", "Ожидается восстановление сети")
             isAuthorized = true
             return
         }
@@ -346,7 +372,7 @@ public final class FailoverEngine: ObservableObject {
         isSwitching = true
         defer { isSwitching = false }
         guard await switcher.recover() else {
-            lastError = l10n.t("Could not restore network settings", "Не вдалося відновити налаштування мережі")
+            lastError = l10n.t("Could not restore network settings", "Не удалось восстановить настройки сети")
             return
         }
         _ = await switcher.removeSudoersRule()
@@ -354,6 +380,7 @@ public final class FailoverEngine: ObservableObject {
     }
 
     public func checkBackups() {
+        refreshBackupScan(force: true)
         networkChanged = true
         Task { [weak self] in await self?.runProbeCycle(forceSpeedtest: false) }
     }
@@ -465,7 +492,7 @@ public final class FailoverEngine: ObservableObject {
 
         let basePingInterval = TimeInterval(max(2, settings.pingIntervalSec))
         let healthTargets = discovered.filter { item in
-            if refreshAll || emergencyBadStreak > 0 || item.isPrimaryDefaultRoute ||
+            if refreshAll || emergencyBadStreak > 0 || wirelessFailures > 0 || item.isPrimaryDefaultRoute ||
                 currentActive?.needsBackup(at: now, settings: settings) == true ||
                 (settings.thresholdPolicy && isHomeInterface(item: item)) { return true }
             if let prior = previousByIface[item.interfaceName], let retry = speedStates[prior.historyID],
@@ -595,6 +622,7 @@ public final class FailoverEngine: ObservableObject {
         }
 
         self.channels = updatedChannels
+        refreshBackupScan()
         if settings.saveHistory {
             archive?.append(updatedChannels.compactMap { ch in
                 guard let sample = ch.history.last, sample.timestamp == completedAt else { return nil }
@@ -629,11 +657,13 @@ public final class FailoverEngine: ObservableObject {
 
         if let targetIface = decision.targetInterface,
            let targetChannel = updatedChannels.first(where: { $0.interfaceName == targetIface }),
-           isAuthorized, !isSwitching, completedAt.timeIntervalSince(lastSwitchAttemptFailed ?? .distantPast) >= 15 {
+           (isAuthorized || testRoute != nil), !isSwitching, completedAt.timeIntervalSince(lastSwitchAttemptFailed ?? .distantPast) >= 15 {
             isSwitching = true
             defer { isSwitching = false }
             let prevName = updatedChannels.first(where: { $0.isActive })?.displayName ?? "—"
-            let outcome = await switcher.switchTo(channel: targetChannel)
+            let outcome: SwitchOutcome
+            if let testRoute { outcome = await testRoute(targetChannel) }
+            else { outcome = await switcher.switchTo(channel: targetChannel) }
             handleSwitchOutcome(
                 outcome,
                 fromName: prevName,
@@ -641,6 +671,7 @@ public final class FailoverEngine: ObservableObject {
                 reason: decision.reason ?? l10n.reasonAutoSwitch,
                 isHomeFailback: decision.isHomeFailback
             )
+            if case .success = outcome { return }
         }
         if !stopped && !sleeping && !networkChanged {
             if handleWirelessCycle(now: clock(), fresh: Set(healthResults.keys)) { return }
@@ -690,7 +721,7 @@ public final class FailoverEngine: ObservableObject {
         if let configured = settings.links[channel.policyKey] { return configured }
         var policy = LinkPolicy()
         let onHotspot = channel.ssid != nil && (radioSession?.phoneSSID == channel.ssid ||
-            (settings.wireless.enabled && channel.ssid == settings.wireless.deviceName))
+            (settings.wirelessReady && channel.ssid == settings.wireless.deviceName))
         // Preserve the reserve for real traffic. Health checks still run.
         if onHotspot || ((channel.kind == .iphoneUSB || channel.kind == .androidUSB) &&
             settings.thresholdPolicy && !channel.isHomeWiFi && channels.contains(where: { $0.isHomeWiFi })) {
@@ -840,6 +871,7 @@ public final class FailoverEngine: ObservableObject {
             if events.count > 20 {
                 events.removeLast(events.count - 20)
             }
+            if testRoute != nil { return }
             if isHomeFailback || hasNotifiedHomeDown && toChannel.isHomeWiFi {
                 hasNotifiedHomeDown = false
                 notifier.send(
@@ -922,8 +954,12 @@ public final class FailoverEngine: ObservableObject {
             )
         }
 
-        let backups = switchable.filter {
-            $0.interfaceName != active.interfaceName && input.settings.links[$0.policyKey]?.allowAutomatic != false
+        let backups = switchable.filter { candidate in
+            guard candidate.interfaceName != active.interfaceName,
+                  input.settings.links[candidate.policyKey]?.allowAutomatic != false else { return false }
+            if input.settings.routingPolicy != .preferHome || candidate.isHomeWiFi { return true }
+            if input.settings.homeWiFiSSID.isEmpty && input.settings.backupMode == .automatic { return true }
+            return input.settings.matchesBackupDevice(candidate)
         }
         let preferHome = input.settings.routingPolicy == .preferHome
         func stableHome(_ ch: NetworkChannel) -> Bool {
@@ -944,11 +980,7 @@ public final class FailoverEngine: ObservableObject {
                     input.freshlyProbedInterfaces.contains(candidate.interfaceName) &&
                     candidate.effectiveLoss < input.settings.emergencyLossThresholdPct &&
                     !(candidate.transferEvidence.recent(input.now, input.settings) && candidate.transferEvidence.result == .low)
-                }.sorted {
-                    let p1 = input.settings.links[$0.policyKey]?.priority ?? 0
-                    let p2 = input.settings.links[$1.policyKey]?.priority ?? 0
-                    return p1 == p2 ? $0.score > $1.score : p1 > p2
-                }.first
+                }.sorted { $0.preferredBackup(over: $1, settings: input.settings) }.first
             } else if !atHome && backups.contains(where: { $0.interfaceName == home.interfaceName }) &&
                 home.healthyForReturn(input.settings) &&
                 home.transferEvidence.confirms(.recovered, at: input.now, settings: input.settings) {
@@ -1002,12 +1034,11 @@ public final class FailoverEngine: ObservableObject {
                             input.freshlyProbedInterfaces.contains(candidate.interfaceName) &&
                             candidate.httpOK && candidate.status != .offline &&
                             candidate.effectiveLoss < input.settings.emergencyLossThresholdPct &&
-                            (!active.httpOK || candidate.score >= active.score + 15)
+                            (!active.httpOK || candidate.score >= active.score + 15 ||
+                             (preferHome && active.isHomeWiFi && candidate.isUSBPhone))
                         })
                         .sorted(by: {
-                            let left = input.settings.links[$0.policyKey]?.priority ?? 0
-                            let right = input.settings.links[$1.policyKey]?.priority ?? 0
-                            return left == right ? $0.score > $1.score : left > right
+                            $0.preferredBackup(over: $1, settings: input.settings)
                         })
                         .first {
                         let l = L10n(lang: input.settings.language)
@@ -1095,24 +1126,92 @@ public final class FailoverEngine: ObservableObject {
 extension FailoverEngine {
     var canReturnHome: Bool { radioSession?.matches(settings) == true }
 
+    var canTryWiFi: Bool {
+        settings.wirelessReady && settings.wireless.usesSavedWiFi && wifiCheck == .visible &&
+        activeChannel?.ssid == settings.homeWiFiSSID && !canReturnHome && mode != .locked && !isSwitching
+    }
+
+    func tryWiFiAndReturn() {
+        guard canTryWiFi, !sleeping, !stopped else { return }
+        let home = settings.homeWiFiSSID
+        let backup = settings.wireless.deviceName
+        guard radio.currentSSID() == home else { return }
+        trialMessage = l10n.t("Testing round trip…", "Проверяю переход и возврат…")
+        launchRadio {
+            do {
+                try await self.connectPhone(home: home, reason: self.l10n.t("Test switch", "Пробное переключение"))
+                guard let session = self.radioSession else { throw HotspotFailure.changed }
+                try await self.checkHome(session, manual: true)
+                self.trialMessage = home + " → " + backup + " → " + home + " · " +
+                    self.l10n.t("Internet verified", "Интернет проверен")
+            } catch {
+                if !Task.isCancelled {
+                    self.trialMessage = (error as? HotspotFailure)?.message(self.l10n) ?? error.localizedDescription
+                    if self.radio.currentSSID() == home {
+                        self.wifiCheck = .failed(error as? HotspotFailure ?? .verification)
+                    }
+                }
+                throw error
+            }
+        }
+    }
+
     func returnHomeNow() {
         guard mode != .locked, !stopped, !sleeping, !isSwitching, let session = radioSession,
               session.matches(settings), radio.currentSSID() == session.phoneSSID else { return }
         launchRadio { try await self.checkHome(session, manual: true) }
     }
 
+    private func clearBackupPrompt() {
+        if backupPrompt != nil { backupPrompt = nil }
+        lastBackupPromptAt = nil
+    }
+
+    // Called only after other interfaces and the configured Wi-Fi have been tried.
+    // Keep the hint visible but send a single notification per incident.
+    private func offerBackupHelp() {
+        guard !sleeping, !stopped, mode == .auto, settings.routingPolicy == .preferHome,
+              let active = activeChannel, active.kind == .wifi, active.isHomeWiFi,
+              let home = active.ssid, radio.currentSSID() == home, home == settings.homeWiFiSSID else { return }
+        let l = l10n
+        let usb = channels.first { settings.matchesBackupDevice($0) && !$0.isActive && $0.isSwitchable &&
+            settings.links[$0.policyKey]?.allowAutomatic != false }
+        let hint: String
+        if settings.backupMode == .wifi {
+            hint = l.t("Check the backup network. For a phone, turn on Personal Hotspot.",
+                       "Проверь запасную сеть. Если это телефон, включи раздачу Wi-Fi.")
+        } else if settings.backupMode == .device {
+            hint = l.t("Check the selected device and its connection.", "Проверь подключение выбранного устройства.") + " " + backupLabel
+        } else if let usb, usb.httpOK && !isAuthorized && testRoute == nil {
+            hint = l.t("Allow USB switching in Settings or turn on the phone’s Wi-Fi hotspot.", "Разреши переход на USB в настройках или включи раздачу Wi-Fi на телефоне.")
+        } else if usb != nil {
+            hint = l.t("Check USB tethering or enable your phone’s Wi-Fi hotspot.", "Проверь режим модема по USB или включи раздачу Wi-Fi на телефоне.")
+        } else {
+            hint = l.t("Connect the phone via USB or turn on its Wi-Fi hotspot.", "Подключи телефон кабелем USB или включи на нём раздачу Wi-Fi.")
+        }
+        if backupPrompt != hint { backupPrompt = hint }
+        guard lastBackupPromptAt == nil else { return }
+        lastBackupPromptAt = clock()
+        if let testHint { testHint(hint) }
+        else if injectedRadio == nil {
+            notifier.send(title: l.t("No usable backup", "Резервная сеть недоступна"), body: hint)
+        }
+    }
+
     private func handleWirelessCycle(now: Date, fresh: Set<String>) -> Bool {
-        guard settings.wirelessReady, mode == .auto, !isSwitching,
-              !stopped, !sleeping, now >= wirelessCooldown else { return false }
-        let current = radio.currentSSID()
+        guard mode == .auto, settings.routingPolicy == .preferHome, !isSwitching,
+              !stopped, !sleeping, !settings.homeWiFiSSID.isEmpty else { return false }
         guard let active = activeChannel, active.kind == .wifi,
-              fresh.contains(active.interfaceName), let name = current, name == active.ssid else {
+              fresh.contains(active.interfaceName), let name = radio.currentSSID(), name == active.ssid else {
             wirelessFailures = 0
+            clearBackupPrompt()
             return false
         }
         let bad = !active.httpOK || active.effectiveLoss >= settings.emergencyLossThresholdPct
         wirelessFailures = bad ? min(wirelessFailures + 1, 2) : 0
         if let session = radioSession {
+            clearBackupPrompt()
+            guard now >= wirelessCooldown else { return false }
             guard session.matches(settings), name == session.phoneSSID else {
                 radioSession = nil
                 wirelessStatus = ""
@@ -1126,22 +1225,38 @@ extension FailoverEngine {
             return false
         }
 
-        guard name == settings.homeWiFiSSID, active.isHomeWiFi,
-              settings.links["ssid:" + settings.wireless.deviceName]?.allowAutomatic != false else { return false }
+        guard name.utf8.elementsEqual(settings.homeWiFiSSID.utf8), active.isHomeWiFi else {
+            clearBackupPrompt()
+            wirelessFailures = 0
+            return false
+        }
         let slow = active.needsBackup(at: now, settings: settings)
-        guard wirelessFailures >= 2 || (slow && now.timeIntervalSince(lastSwitchAt ?? .distantPast) >= settings.antiFlapCooldownSec)
-        else { return false }
-        guard radio.devices.contains(where: { $0.id == settings.wireless.deviceID }) else {
-            wirelessStatus = HotspotFailure.noDevice.localizedDescription
+        if !bad && !slow {
+            if backupPrompt != nil { wirelessStatus = "" }
+            clearBackupPrompt()
+            return false
+        }
+        guard now >= wirelessCooldown, wirelessFailures >= 2 ||
+                (slow && now.timeIntervalSince(lastSwitchAt ?? .distantPast) >= settings.antiFlapCooldownSec) else { return false }
+        guard settings.wirelessReady,
+              settings.links["ssid:" + settings.wireless.deviceName]?.allowAutomatic != false else {
+            offerBackupHelp()
+            return false
+        }
+        guard settings.wireless.usesSavedWiFi || radio.devices.contains(where: { $0.id == settings.wireless.deviceID }) else {
+            wirelessStatus = HotspotFailure.noDevice.message(l10n)
+            offerBackupHelp()
             return false
         }
         let reason = slow ? settings.lowSpeedReason : l10n.reasonLinkLost
-        launchRadio { try await self.connectPhone(home: name, reason: reason) }
+        launchRadio(outbound: true) { try await self.connectPhone(home: name, reason: reason) }
         return true
     }
 
-    private func launchRadio(_ operation: @escaping @MainActor () async throws -> Void) {
+    private func launchRadio(outbound: Bool = false, _ operation: @escaping @MainActor () async throws -> Void) {
         guard wirelessTask == nil, !isSwitching else { return }
+        scanTask?.cancel()
+        scanTask = nil
         isSwitching = true
         wirelessTask = Task { @MainActor in
             defer {
@@ -1149,7 +1264,10 @@ extension FailoverEngine {
                 isSwitching = false
                 wirelessFailures = 0
                 discovery.invalidate()
-                if !stopped && !sleeping { checkBackups() }
+                if !stopped && !sleeping {
+                    networkChanged = true
+                    Task { [weak self] in await self?.runProbeCycle(forceSpeedtest: false) }
+                }
             }
             if let pending = speedTask { await pending.value }
             do {
@@ -1158,8 +1276,14 @@ extension FailoverEngine {
             } catch is CancellationError {
                 wirelessStatus = ""
             } catch {
-                wirelessStatus = error.localizedDescription
+                guard !Task.isCancelled else { return }
+                wirelessStatus = (error as? HotspotFailure)?.message(l10n) ?? error.localizedDescription
                 wirelessCooldown = clock().addingTimeInterval(30)
+                if outbound {
+                    wifiCheck = .failed((error as? HotspotFailure) ?? .verification)
+                    nextScan = clock().addingTimeInterval(30)
+                    offerBackupHelp()
+                }
             }
         }
     }
@@ -1202,10 +1326,22 @@ extension FailoverEngine {
             nextCheck: clock().addingTimeInterval(Double(settings.wireless.retryMinutes) * 60))
     }
 
+    private func joinSelectedPhone() async throws -> String {
+        try Task.checkCancellation()
+        let target = settings.wireless
+        guard settings.wirelessReady else { throw HotspotFailure.changed }
+        if target.usesSavedWiFi {
+            let actual = try await radio.joinSavedPhone(ssid: target.deviceName)
+            guard actual.utf8.elementsEqual(target.deviceName.utf8) else { throw HotspotFailure.verification }
+            return actual
+        }
+        return try await radio.joinPhone(id: target.deviceID)
+    }
+
     private func connectPhone(home: String, reason: String) async throws {
         guard radio.currentSSID() == home else { throw HotspotFailure.changed }
-        wirelessStatus = l10n.t("Connecting to iPhone…", "З’єднання з iPhone…")
-        let name = try await radio.joinPhone(id: settings.wireless.deviceID)
+        wirelessStatus = l10n.t("Connecting to backup Wi-Fi…", "Подключаю запасной Wi-Fi…")
+        let name = try await joinSelectedPhone()
         guard name != home else { throw HotspotFailure.changed }
         do {
             _ = try await checkedWiFi(name)
@@ -1223,7 +1359,7 @@ extension FailoverEngine {
         guard session.matches(settings), radio.currentSSID() == session.phoneSSID else { throw HotspotFailure.changed }
         let home = session.home
         radioSession = makeSession(phone: session.phoneSSID, home: home)
-        wirelessStatus = l10n.t("Checking home Wi-Fi…", "Перевірка домашнього Wi-Fi…")
+        wirelessStatus = l10n.t("Checking home Wi-Fi…", "Проверяю основную сеть…")
         do {
             try await radio.joinHome(ssid: home)
             let item = try await checkedWiFi(home)
@@ -1251,10 +1387,143 @@ extension FailoverEngine {
             try Task.checkCancellation()
             guard radio.currentSSID() == home else { throw error }
             guard !manual else { radioSession = nil; throw error }
-            let name = try await radio.joinPhone(id: session.deviceID)
+            guard session.matches(settings) else { throw HotspotFailure.changed }
+            let name = try await joinSelectedPhone()
             _ = try await checkedWiFi(name)
             radioSession = makeSession(phone: name, home: home)
-            recordWirelessSwitch(from: home, to: name, reason: l10n.t("Home Wi-Fi not ready", "Домашня мережа ще не готова"))
+            recordWirelessSwitch(from: home, to: name, reason: l10n.t("Home Wi-Fi not ready", "Основная сеть пока медленная"))
+        }
+    }
+}
+
+// Standby checks never change the active route. A visible saved Wi-Fi network
+// still needs DHCP and HTTPS verification after association.
+extension FailoverEngine {
+    private func resetBackupScan() {
+        scanTask?.cancel()
+        scanTask = nil
+        nextScan = .distantPast
+        wifiCheck = .pending
+    }
+
+    private func refreshBackupScan(force: Bool = false) {
+        guard settings.wirelessReady, !stopped, !sleeping, !isSwitching,
+              !canReturnHome, activeChannel?.ssid != settings.wireless.deviceName,
+              scanTask == nil, force || clock() >= nextScan else { return }
+        guard settings.wireless.usesSavedWiFi else {
+            if force && injectedRadio == nil {
+                hotspot.stop()
+                hotspot.start()
+            }
+            return
+        }
+        let home = settings.homeWiFiSSID
+        let name = settings.wireless.deviceName
+        nextScan = clock().addingTimeInterval(60)
+        let adapter = radio
+        scanTask = Task { [weak self] in
+            let result: WiFiCheck
+            do {
+                try await adapter.verifyBackup(home: home, backup: name)
+                result = .visible
+            } catch {
+                result = .failed(error as? HotspotFailure ?? .scan)
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.scanTask = nil
+            self.wifiCheck = result
+        }
+    }
+
+    var backupLabel: String {
+        let wifi = settings.wireless.deviceName
+        switch settings.backupMode {
+        case .wifi: return wifi.isEmpty ? "Wi-Fi" : wifi
+        case .automatic: return settings.wirelessReady ? "USB → " + wifi : "USB"
+        case .device:
+            switch settings.backupDevice {
+            case "usb:iphone": return "iPhone USB"
+            case "usb:android": return "Android USB"
+            default:
+                return channels.first(where: settings.matchesBackupDevice)?.displayName ??
+                    settings.backupDevice.split(separator: ":", maxSplits: 1).last.map(String.init) ?? "USB"
+            }
+        }
+    }
+
+    private enum BackupState {
+        case checking, connected, ready, visible, missing(String)
+    }
+
+    private var backupState: BackupState {
+        let l = l10n
+        guard settings.routingPolicy == .preferHome else { return .checking }
+        if isSwitching { return .checking }
+        let devices = channels.filter(settings.matchesBackupDevice)
+        if let active = activeChannel,
+           settings.matchesBackupDevice(active) || canReturnHome ||
+            (settings.wirelessReady && active.ssid == settings.wireless.deviceName) {
+            return active.httpOK ? .connected : .missing(l.t("No internet access.", "Нет доступа к интернету."))
+        }
+        guard !settings.homeWiFiSSID.isEmpty || !settings.manualHomeInterfaces.isEmpty else {
+            return .missing(l.t("Choose the primary network.", "Укажи основную сеть."))
+        }
+        let permitted = isAuthorized || testRoute != nil
+        let now = clock()
+        let ttl = Double(settings.pingIntervalSec * lastBackupMultiplier + 12)
+        let available = devices.contains {
+            $0.isSwitchable && $0.httpOK && $0.status != .offline &&
+            settings.links[$0.policyKey]?.allowAutomatic != false &&
+            $0.effectiveLoss < settings.emergencyLossThresholdPct &&
+            now.timeIntervalSince($0.lastProbeAt ?? .distantPast) <= ttl &&
+            !($0.transferEvidence.recent(now, settings) && $0.transferEvidence.result == .low)
+        }
+        if available && permitted && lastSwitchAttemptFailed.map({ now.timeIntervalSince($0) >= 15 }) != false {
+            return .ready
+        }
+        if settings.wirelessReady {
+            guard settings.links["ssid:" + settings.wireless.deviceName]?.allowAutomatic != false else {
+                return .missing(l.t("Switching to this network is disabled.", "Переход на эту сеть отключён."))
+            }
+            if !settings.wireless.usesSavedWiFi {
+                if case .failed(let reason) = wifiCheck, now < nextScan { return .missing(reason.message(l)) }
+                return radio.devices.contains(where: { $0.id == settings.wireless.deviceID }) ?
+                    .visible : .missing(HotspotFailure.noDevice.message(l))
+            }
+            switch wifiCheck {
+            case .pending: return .checking
+            case .visible: return .visible
+            case .failed(let reason): return .missing(reason.message(l))
+            }
+        }
+        if settings.backupMode == .wifi {
+            return .missing(l.t("Choose a different saved network.", "Выбери другую сохранённую сеть."))
+        }
+        if devices.isEmpty {
+            return .missing(l.t("Device not connected.", "Устройство не подключено."))
+        }
+        if !permitted {
+            return .missing(l.t("Allow switching in Settings.", "Разреши переключение в настройках."))
+        }
+        return .missing(l.t("Check the device and internet access.", "Проверь устройство и доступ в интернет."))
+    }
+
+    var backupUnavailable: Bool {
+        if case .missing = backupState { return true }
+        return false
+    }
+    var backupDetail: String? {
+        if case .missing(let why) = backupState { return why }
+        return nil
+    }
+    var backupStatusText: String {
+        let l = l10n
+        switch backupState {
+        case .checking: return l.t("Checking backup…", "Проверяю резерв…")
+        case .visible: return l.t("Wi-Fi found. Internet will be checked on connection.", "Сеть видна. Интернет проверю при подключении.")
+        case .ready: return l.t("Device ready", "Устройство готово")
+        case .connected: return l.t("Using backup", "Работает резерв")
+        case .missing: return l.t("Backup unavailable", "Резерв недоступен")
         }
     }
 }

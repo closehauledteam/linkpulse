@@ -52,25 +52,54 @@ struct SpeedEvidence: Equatable {
 
 struct WirelessSettings: Codable, Equatable {
     var enabled = false
-    var deviceID = ""
+    var deviceID = HotspotDevice.savedNetworkID
     var deviceName = ""
     var retryMinutes = 5
+    var usesSavedWiFi: Bool { deviceID == HotspotDevice.savedNetworkID }
+    var needsDiscovery: Bool { enabled && !usesSavedWiFi }
     func configured(home: String) -> Bool {
-        enabled && !deviceID.isEmpty && !deviceName.isEmpty && !home.isEmpty &&
-        home != deviceName && home != "<redacted>"
+        enabled && !deviceID.isEmpty && !deviceName.isEmpty && HotspotDevice.validSavedName(home) &&
+        home != deviceName && (!usesSavedWiFi || HotspotDevice.validSavedName(deviceName))
     }
 }
 
 extension AppSettings {
     var thresholdPolicy: Bool { routingPolicy == .preferHome && limits.active && speedtestIntervalSec > 0 }
     var transferBytes: Int { (speedtestSizeKB + InterfaceProber.uploadSizeKB(speedtestSizeKB)) * 1024 }
-    var wirelessReady: Bool { routingPolicy == .preferHome && wireless.configured(home: homeWiFiSSID) }
+    var wirelessReady: Bool {
+        backupMode != .device && routingPolicy == .preferHome && wireless.configured(home: homeWiFiSSID)
+    }
+    var browseHotspots: Bool { backupMode != .device && routingPolicy == .preferHome && wireless.needsDiscovery }
+    func matchesBackupDevice(_ channel: NetworkChannel) -> Bool {
+        guard !channel.isHomeWiFi else { return false }
+        switch backupMode {
+        case .wifi: return false
+        case .automatic: return channel.isUSBPhone
+        case .device:
+            switch backupDevice {
+            case "usb:iphone": return channel.kind == .iphoneUSB
+            case "usb:android": return channel.kind == .androidUSB
+            default: return !backupDevice.isEmpty && channel.policyKey == backupDevice
+            }
+        }
+    }
     var lowSpeedReason: String {
-        L10n(lang: language).t("Home Wi-Fi below speed limit twice", "Швидкість домашньої мережі двічі нижча за поріг")
+        L10n(lang: language).t("Home Wi-Fi below speed limit twice", "Скорость основной сети дважды упала ниже порога")
     }
 }
 
 extension NetworkChannel {
+    var isUSBPhone: Bool { kind == .iphoneUSB || kind == .androidUSB }
+
+    func preferredBackup(over other: NetworkChannel, settings: AppSettings) -> Bool {
+        if settings.routingPolicy == .preferHome, isUSBPhone != other.isUSBPhone {
+            return isUSBPhone
+        }
+        let ownPriority = settings.links[policyKey]?.priority ?? 0
+        let otherPriority = settings.links[other.policyKey]?.priority ?? 0
+        return ownPriority == otherPriority ? score > other.score : ownPriority > otherPriority
+    }
+
     func healthyForReturn(_ settings: AppSettings) -> Bool {
         httpOK && effectiveLoss <= 2 && (avgPingMs ?? ttfbMs ?? 999) < (icmpUnavailable ? 600 : 150)
     }
@@ -91,7 +120,8 @@ struct WirelessSession: Equatable {
     var nextCheck: Date
     func matches(_ settings: AppSettings) -> Bool {
         settings.wirelessReady && settings.wireless.deviceID == deviceID &&
-            settings.homeWiFiSSID == home && phoneSSID != home && !phoneSSID.isEmpty
+            settings.homeWiFiSSID.utf8.elementsEqual(home.utf8) && phoneSSID != home && !phoneSSID.isEmpty &&
+            (!settings.wireless.usesSavedWiFi || settings.wireless.deviceName.utf8.elementsEqual(phoneSSID.utf8))
     }
     func mayReturn(_ settings: AppSettings, ssid: String?, now: Date, mode: FailoverMode) -> Bool {
         matches(settings) && mode == .auto && ssid == phoneSSID && now >= nextCheck
@@ -103,6 +133,12 @@ protocol HotspotRouting: AnyObject {
     var devices: [HotspotDevice] { get }
     func currentSSID() -> String?
     func joinPhone(id: String) async throws -> String
+    func joinSavedPhone(ssid: String) async throws -> String
+    func verifyBackup(home: String, backup: String) async throws
     func joinHome(ssid: String) async throws
 }
-extension InstantHotspot: HotspotRouting {}
+extension InstantHotspot: HotspotRouting {
+    func verifyBackup(home: String, backup: String) async throws {
+        try await Self.checkBackup(home: home, backup: backup)
+    }
+}

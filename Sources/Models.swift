@@ -18,18 +18,18 @@ enum RelativeTime {
         guard elapsed.isFinite, elapsed < Double(Int.max / 2) else { return "—" }
         let seconds = Int(max(0, elapsed))
         if seconds < 60 {
-            return l10n.t("\(seconds)s ago", "\(seconds)с тому")
+            return l10n.t("\(seconds)s ago", "\(seconds) с назад")
         }
         if seconds < 3600 {
             let m = seconds / 60
-            return l10n.t("\(m)m ago", "\(m) хв тому")
+            return l10n.t("\(m)m ago", "\(m) мин назад")
         }
         let h = seconds / 3600
         let m = (seconds % 3600) / 60
         if m == 0 {
-            return l10n.t("\(h)h ago", "\(h) год тому")
+            return l10n.t("\(h)h ago", "\(h) ч назад")
         }
-        return l10n.t("\(h)h \(m)m ago", "\(h) год \(m) хв тому")
+        return l10n.t("\(h)h \(m)m ago", "\(h) ч \(m) мин назад")
     }
 
     static func formatUntil(_ target: Date, now: Date, l10n: L10n) -> String {
@@ -37,18 +37,18 @@ enum RelativeTime {
         guard remaining.isFinite, remaining < Double(Int.max / 2) else { return "—" }
         let seconds = Int(max(0, remaining))
         if seconds < 60 {
-            return l10n.t("in \(seconds)s", "через \(seconds)с")
+            return l10n.t("in \(seconds)s", "через \(seconds) с")
         }
         if seconds < 3600 {
             let m = seconds / 60
-            return l10n.t("in \(m)m", "через \(m) хв")
+            return l10n.t("in \(m)m", "через \(m) мин")
         }
         let h = seconds / 3600
         let m = (seconds % 3600) / 60
         if m == 0 {
-            return l10n.t("in \(h)h", "через \(h) год")
+            return l10n.t("in \(h)h", "через \(h) ч")
         }
-        return l10n.t("in \(h)h \(m)m", "через \(h) год \(m) хв")
+        return l10n.t("in \(h)h \(m)m", "через \(h) ч \(m) мин")
     }
 }
 
@@ -295,6 +295,10 @@ public enum RoutingPolicy: String, Codable, CaseIterable {
     case preferHome, bestQuality, failoverOnly
 }
 
+enum BackupMode: String, Codable, CaseIterable {
+    case automatic, device, wifi
+}
+
 public struct LinkPolicy: Codable, Equatable {
     public var allowAutomatic = true
     public var automaticTests = true
@@ -305,6 +309,8 @@ public struct LinkPolicy: Codable, Equatable {
 public struct AppSettings: Codable, Equatable {
     var limits = SpeedLimits()
     var wireless = WirelessSettings()
+    var backupMode: BackupMode = .automatic
+    var backupDevice = "usb:iphone"
     public var saveHistory = true
     public var enableRouteDiagnostics = false
     public var menuMetric: MenuMetric = .automatic
@@ -380,6 +386,9 @@ public struct AppSettings: Codable, Equatable {
         limits = try c.decodeIfPresent(SpeedLimits.self, forKey: .limits) ?? SpeedLimits()
         limits.normalize()
         wireless = try c.decodeIfPresent(WirelessSettings.self, forKey: .wireless) ?? WirelessSettings()
+        backupMode = try c.decodeIfPresent(BackupMode.self, forKey: .backupMode) ?? .automatic
+        backupDevice = try c.decodeIfPresent(String.self, forKey: .backupDevice) ?? "usb:iphone"
+        if wireless.deviceID.isEmpty && wireless.deviceName.isEmpty { wireless.deviceID = HotspotDevice.savedNetworkID }
         wireless.retryMinutes = min(60, max(1, wireless.retryMinutes))
         saveHistory = try c.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? true
         enableRouteDiagnostics = try c.decodeIfPresent(Bool.self, forKey: .enableRouteDiagnostics) ?? false
@@ -450,7 +459,9 @@ public final class SettingsStore {
     public func loadSettings() -> AppSettings {
         guard let data = defaults.data(forKey: settingsKey),
               let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) else {
-            return .default
+            var fresh = AppSettings.default
+            if Locale.preferredLanguages.first?.hasPrefix("ru") == true { fresh.language = .ru }
+            return fresh
         }
         return decoded
     }

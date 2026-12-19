@@ -18,7 +18,7 @@ struct ElapsedAttemptTime: View {
     }
 
     private func label(now: Date) -> some View {
-        Text(ElapsedTime.format(since: date, now: now) + " " + l.t("ago", "тому"))
+        Text(ElapsedTime.format(since: date, now: now) + " " + l.t("ago", "назад"))
             .monospacedDigit()
             .help(date.formatted(date: .abbreviated, time: .standard))
     }
@@ -27,10 +27,10 @@ struct ElapsedAttemptTime: View {
 extension ScoreConfidence {
     func label(_ l: L10n) -> String {
         switch self {
-        case .measured: return l.t("Measured", "Виміряно")
-        case .estimated: return l.t("Estimated", "Оцінка")
-        case .stale: return l.t("Stale", "Застаріло")
-        case .unavailable: return l.t("Unavailable", "Недоступно")
+        case .measured: return l.t("Measured", "Измерено")
+        case .estimated: return l.t("Estimated", "Оценка")
+        case .stale: return l.t("Stale", "Устарело")
+        case .unavailable: return l.t("Unavailable", "Нет данных")
         }
     }
 }
@@ -47,14 +47,14 @@ struct ScoreDetails: View {
             Text(l.t("Base", "База") + String(format: " %.1f   ·   ", parts.base) +
                 l.metricLoss + String(format: " −%.1f   ·   ", parts.loss) +
                 l.metricPing + String(format: " −%.1f", parts.delay))
-            Text(l.t("Jitter", "Джитер") + String(format: " −%.1f   ·   HTTPS −%.1f", parts.jitter, parts.https))
+            Text(l.t("Jitter", "Джиттер") + String(format: " −%.1f   ·   HTTPS −%.1f", parts.jitter, parts.https))
             Text(ch.freshSpeed(at: Date(), settings: settings) == nil
-                ? l.t("Estimated from connectivity, delay and loss", "Оцінка за доступністю, затримкою та втратами")
-                : l.t("Download score adjusted for delay, jitter and loss", "Оцінка швидкості з урахуванням затримки, джитера та втрат"))
-            Text("HTTPS \(ch.httpOK ? "✓" : "×")   ·   TTFB \(ms(ch.ttfbMs))   ·   \(l.t("Jitter", "Джитер")) \(ms(ch.jitterMs))")
+                ? l.t("Estimated from connectivity, delay and loss", "Оценка по доступности сети, задержке и потерям")
+                : l.t("Download score adjusted for delay, jitter and loss", "Скорость приёма с поправкой на задержку, джиттер и потери"))
+            Text("HTTPS \(ch.httpOK ? "✓" : "×")   ·   TTFB \(ms(ch.ttfbMs))   ·   \(l.t("Jitter", "Джиттер")) \(ms(ch.jitterMs))")
             if let date = ch.lastSpeedTestAt {
                 HStack {
-                    Text(l.t("Last speed test", "Останній тест швидкості"))
+                    Text(l.t("Last speed test", "Последний замер"))
                     Text(date, style: .relative)
                 }
             }
@@ -77,19 +77,19 @@ extension SpeedTestState {
     func label(_ l: L10n) -> String {
         switch phase {
         case .running: return l.speedTestRunning
-        case .manual: return l.t("Manual tests only", "Лише ручні тести")
-        case .power: return l.t("Low Power Mode", "Енергозбереження")
-        case .budget: return l.t("Daily limit reached", "Денний ліміт вичерпано")
-        case .busy: return l.t("Deferred during network activity", "Відкладено через активність мережі")
-        case .offline: return l.t("HTTPS unavailable", "HTTPS недоступний")
-        case .waiting: return l.t("Waiting for connectivity check", "Очікування перевірки мережі")
-        case .scheduled: return l.t("Next test", "Наступний тест")
+        case .manual: return l.t("Manual tests only", "Только вручную")
+        case .power: return l.t("Low Power Mode", "Энергосбережение")
+        case .budget: return l.t("Daily limit reached", "Дневной лимит исчерпан")
+        case .busy: return l.t("Deferred during network activity", "Замер отложен из-за нагрузки на сеть")
+        case .offline: return l.t("HTTPS unavailable", "HTTPS недоступен")
+        case .waiting: return l.t("Waiting for connectivity check", "Ожидание проверки сети")
+        case .scheduled: return l.t("Next test", "Следующий замер")
         case .failed(let failure):
             switch failure {
-            case .timeout: return l.t("Timed out", "Час вичерпано")
+            case .timeout: return l.t("Timed out", "Нет ответа")
             case .http(let code): return "HTTP \(code)"
-            case .transport(let code): return l.t("Connection error", "Помилка з’єднання") + " \(code)"
-            case .invalid: return l.t("Invalid measurement", "Некоректний вимір")
+            case .transport(let code): return l.t("Connection error", "Ошибка соединения") + " \(code)"
+            case .invalid: return l.t("Invalid measurement", "Ошибка замера")
             }
         }
     }
@@ -161,6 +161,46 @@ struct ChannelPlot: View {
         }
     }
 
+    private var chartControls: some View {
+        HStack(spacing: 6) {
+            Picker(l.t("Period", "Период"), selection: $period) {
+                ForEach([300, 900, 3600, 86400], id: \.self) { seconds in
+                    Text(seconds < 3600
+                         ? "\(seconds / 60)" + l.t(" min", " мин")
+                         : "\(seconds / 3600)" + l.t(" h", " ч")).tag(seconds)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 86)
+            // AppKit's segmented picker sizes every segment to its widest title.
+            // Flexible buttons keep all five measurements on one row.
+            HStack(spacing: 1) {
+                ForEach(ChartMetric.allCases) { item in
+                    let selected = item == metric
+                    Button { metric = item } label: {
+                        Text(item == .speed ? l.t("↓ Speed", "↓ Приём") : item.title(l))
+                            .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .foregroundColor(selected ? .white : .primary)
+                            .frame(maxWidth: .infinity, minHeight: 20)
+                            .background(selected ? Color.accentColor : Color.clear)
+                            .cornerRadius(4)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .help(item.title(l))
+                }
+            }
+            .padding(2)
+            .frame(maxWidth: .infinity)
+            .background(Color.primary.opacity(0.08))
+            .cornerRadius(6)
+        }
+    }
+
     var body: some View {
         let now = Date()
         let cutoff = now.addingTimeInterval(-Double(period))
@@ -180,21 +220,12 @@ struct ChannelPlot: View {
         let lastTestedDate = ch.lastSpeedTestAt ?? archive.speeds.last?.timestamp ?? archive.leadingSpeed?.timestamp
 
         VStack(spacing: 6) {
-            HStack(spacing: 5) {
-                Picker("", selection: $period) {
-                    ForEach([300,900,3600,86400], id: \.self) { seconds in
-                        Text(seconds < 3600 ? "\(seconds/60)" + l.t("m", " хв") : "\(seconds/3600)" + l.t("h", " год")).tag(seconds)
-                    }
-                }.labelsHidden().frame(width: 60).controlSize(.small)
-                Picker("", selection: $metric) {
-                    ForEach(ChartMetric.allCases) { m in Text(m.title(l)).tag(m) }
-                }.pickerStyle(.segmented).labelsHidden().controlSize(.small)
-            }
+            chartControls
             SparklineView(points: samples, isLowerBetter: [.ping, .loss, .jitter].contains(metric),
                 unitSuffix: unit, isSpeedUnit: metric == .speed,
                 fallbackColor: HealthColor.swiftUIColor(score: ch.score, status: ch.status),
                 fixedBounds: metric == .score ? (0, 100) : nil, l10n: l, fractional: metric == .jitter,
-                emptyLabel: metric == .speed ? l.t("No speed tests in this period", "За цей час немає тестів швидкості") : nil,
+                emptyLabel: metric == .speed ? l.t("No speed tests in this period", "За этот период замеров нет") : nil,
                 period: period, end: now, sampleInterval: Double(interval),
                 leadingAnchor: data.anchor,
                 carryForwardReference: carryForward,
@@ -205,12 +236,12 @@ struct ChannelPlot: View {
                 if metric == .speed {
                     SpeedFooterStatus(state: state, lastTested: lastTestedDate, l: l, engine: engine)
                     Spacer(minLength: 4)
-                    Button(l.t("Test now", "Перевірити")) { engine.testSpeed(ch) }
+                    Button(l.t("Test now", "Измерить")) { engine.testSpeed(ch) }
                         .controlSize(.mini)
                         .disabled(engine.isRunningSpeedtest || engine.isSwitching)
                 } else {
                     if ch.icmpUnavailable {
-                        Text(l.t("ICMP unavailable", "ICMP недоступний"))
+                        Text(l.t("ICMP unavailable", "ICMP недоступен"))
                             .foregroundColor(.secondary)
                     }
                     Spacer()
@@ -278,19 +309,19 @@ private struct SpeedFooterStatus: View {
         case .failed:
             var parts = [state.label(l)]
             if let next = state.scheduledDate, next > now {
-                parts.append(l.t("Next", "Далі") + " " + RelativeTime.formatUntil(next, now: now, l10n: l))
+                parts.append(l.t("Next", "Далее") + " " + RelativeTime.formatUntil(next, now: now, l10n: l))
             } else if let attempt = state.lastAttempt {
                 parts.append(RelativeTime.formatAgo(since: attempt, now: now, l10n: l))
             }
             return (parts.joined(separator: " · "), .orange)
         case .scheduled:
             if let tested = lastTested, let next = state.scheduledDate {
-                let text = l.t("Tested", "Тест") + " " + RelativeTime.formatAgo(since: tested, now: now, l10n: l)
-                    + " · " + l.t("Next", "Далі") + " " + RelativeTime.formatUntil(next, now: now, l10n: l)
+                let text = l.t("Tested", "Проверено") + " " + RelativeTime.formatAgo(since: tested, now: now, l10n: l)
+                    + " · " + l.t("Next", "Далее") + " " + RelativeTime.formatUntil(next, now: now, l10n: l)
                 return (text, .secondary)
             }
             if let next = state.scheduledDate {
-                return (l.t("Next test", "Наступний тест") + " " + RelativeTime.formatUntil(next, now: now, l10n: l), .secondary)
+                return (l.t("Next test", "Следующий замер") + " " + RelativeTime.formatUntil(next, now: now, l10n: l), .secondary)
             }
             return (state.label(l), .secondary)
         default:
@@ -308,13 +339,13 @@ private struct SpeedFooterStatus: View {
             lines.append(SpeedTestState(phase: .failed(err)).label(l))
         }
         if let tested = lastTested {
-            lines.append(l.t("Speed tested", "Тест швидкості") + ": " + tested.formatted(date: .abbreviated, time: .standard))
+            lines.append(l.t("Speed tested", "Скорость измерена") + ": " + tested.formatted(date: .abbreviated, time: .standard))
         }
         if let attempt = state.lastAttempt {
-            lines.append(l.t("Last attempt", "Остання спроба") + ": " + attempt.formatted(date: .abbreviated, time: .standard))
+            lines.append(l.t("Last attempt", "Последняя попытка") + ": " + attempt.formatted(date: .abbreviated, time: .standard))
         }
         if let next = state.scheduledDate {
-            lines.append(l.t("Next test", "Наступний тест") + ": " + next.formatted(date: .omitted, time: .standard))
+            lines.append(l.t("Next test", "Следующий замер") + ": " + next.formatted(date: .omitted, time: .standard))
         }
         return lines.joined(separator: "\n")
     }

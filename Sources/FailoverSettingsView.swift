@@ -41,24 +41,54 @@ struct FailoverSettingsView: View {
     @ObservedObject var engine: FailoverEngine
     @ObservedObject var hotspot: InstantHotspot
     @State private var draft: LimitDraft
+    @State private var backupSSID: String
+    @State private var confirmTrial = false
     private var l: L10n { engine.l10n }
 
     init(engine: FailoverEngine, hotspot: InstantHotspot) {
         self.engine = engine
         self.hotspot = hotspot
         self._draft = State(initialValue: LimitDraft(engine.settings.limits))
+        let config = engine.settings.wireless
+        self._backupSSID = State(initialValue: config.deviceID == HotspotDevice.savedNetworkID ? config.deviceName : "")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            limits
+        VStack(alignment: .leading, spacing: 8) {
+            if engine.settings.backupMode != .device { wireless }
+            backupStatus
+            if engine.canTryWiFi && backupSSID == engine.settings.wireless.deviceName {
+                if confirmTrial {
+                    note(l.t("This briefly disconnects Wi-Fi and may use mobile data.", "Связь ненадолго прервётся. Возможен расход мобильного трафика."), warning: true)
+                    HStack {
+                        Button(l.t("Cancel", "Отмена")) { confirmTrial = false }
+                        Button(l.t("Switch and return", "Перейти и вернуться")) {
+                            confirmTrial = false
+                            engine.tryWiFiAndReturn()
+                        }
+                    }
+                } else {
+                    Button(l.t("Test Wi-Fi switch…", "Пробное переключение Wi-Fi…")) { confirmTrial = true }
+                }
+            }
+            if let message = engine.trialMessage { note(message) }
             Divider()
-            wireless
+            limits
+            Picker(l.t("Speed check", "Проверять скорость"), selection: $engine.settings.speedtestIntervalSec) {
+                ForEach(SpeedtestIntervalOption.allCases) { option in
+                    Text(l.speedtestIntervalTitle(option)).tag(option.rawValue)
+                }
+            }
+            .pickerStyle(.menu)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .font(.system(size: 12))
         .controlSize(.small)
         .onChange(of: engine.settings.limits) { updated in
             draft = LimitDraft(updated)
+        }
+        .onChange(of: engine.settings.wireless.deviceName) { name in
+            backupSSID = engine.settings.wireless.deviceID == HotspotDevice.savedNetworkID ? name : ""
         }
     }
 
@@ -70,48 +100,66 @@ struct FailoverSettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var backupStatus: some View {
+        HStack(alignment: .center, spacing: 6) {
+            if engine.backupUnavailable {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundColor(.orange)
+                    .accessibilityLabel(l.t("Backup unavailable", "Резерв недоступен"))
+            }
+            Text(engine.backupDetail ?? engine.backupStatusText)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(engine.backupUnavailable ? .orange : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(l.t("Check", "Проверить")) { engine.checkBackups() }
+                .fixedSize()
+                .disabled(engine.isSwitching || hotspot.isJoining)
+        }
+    }
+
     private var limits: some View {
         let rule = engine.settings.limits
         let candidate = draft.applying(to: rule)
         let edited = draft != LimitDraft(rule)
         return VStack(alignment: .leading, spacing: 6) {
-            Toggle(l.t("Switch on low speed", "Перемикати за низької швидкості"), isOn: $engine.settings.limits.enabled)
+            Toggle(l.t("Switch on low speed", "Переключать при падении скорости"), isOn: $engine.settings.limits.enabled)
                 .font(.system(size: 12, weight: .semibold))
             if rule.enabled {
                 HStack(spacing: 8) {
                     Text(l.unitMbps).frame(maxWidth: .infinity, alignment: .leading)
-                    Text(l.t("Below", "Нижче")).frame(width: 80)
-                    Text(l.t("Return at", "Повернення")).frame(width: 90)
+                    Text(l.t("Below", "Если ниже")).frame(width: 90)
+                    Text(l.t("Return at", "Возврат от")).frame(width: 98)
                 }
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.secondary)
                 .accessibilityHidden(true)
-                limitRow(l.t("Download", "Завантаження"), lower: $draft.down, recovery: $draft.recoveryDown)
-                limitRow(l.t("Upload", "Віддача"), lower: $draft.up, recovery: $draft.recoveryUp)
+                limitRow(l.t("Download", "Приём"), lower: $draft.down, recovery: $draft.recoveryDown)
+                limitRow(l.t("Upload", "Отдача"), lower: $draft.up, recovery: $draft.recoveryUp)
                 if edited {
                     HStack {
                         if candidate == nil {
                             note(l.t("Use 0–10,000. Return must be at least the lower limit.",
-                                     "Введіть 0–10 000. Поріг повернення не може бути нижчим."), warning: true)
+                                     "Числа от 0 до 10 000. Порог возврата не ниже порога переключения."), warning: true)
                         }
                         Spacer(minLength: 0)
-                        Button(l.t("Cancel", "Скасувати")) { draft = LimitDraft(rule) }
-                        Button(l.t("Apply", "Застосувати")) { applyLimits() }
+                        Button(l.t("Cancel", "Отмена")) { draft = LimitDraft(rule) }
+                        Button(l.t("Apply", "Применить")) { applyLimits() }
                             .buttonStyle(.borderedProminent)
                             .disabled(candidate == nil)
                     }
                 }
                 note(l.t("Switch after two slow tests in either direction. Set a lower limit to 0 to ignore that direction.",
-                         "Перемикання після двох повільних тестів у будь-якому напрямку. Нижня межа 0 вимикає перевірку напрямку."))
+                         "Два замера подряд ниже порога приёма или отдачи включат резерв. Укажи 0, чтобы пропустить направление."))
                 if engine.settings.routingPolicy != .preferHome || engine.mode != .auto {
-                    note(l.t("Use Auto and Prefer home Wi-Fi to activate these limits.",
-                             "Для цих порогів увімкніть Auto та «Домашній Wi-Fi»."), warning: true)
+                    note(l.t("Use Auto and Prefer primary Wi-Fi for these limits.",
+                             "Выбери «Авто» и «Дополнительно → Выбор сети → Основная сеть Wi-Fi»."), warning: true)
                 } else if engine.settings.homeWiFiSSID.isEmpty && engine.settings.manualHomeInterfaces.isEmpty {
                     note(l.t("Choose your home Wi-Fi above to use these limits.",
-                             "Виберіть домашній Wi-Fi вище, щоб задіяти пороги."), warning: true)
+                             "Укажи основную сеть Wi-Fi выше."), warning: true)
                 } else if engine.settings.speedtestIntervalSec == 0 {
                     note(l.t("Select a speed test interval below for automatic measurements.",
-                             "Виберіть нижче інтервал для автоматичних тестів."), warning: true)
+                             "Выбери интервал проверки скорости."), warning: true)
                 }
             }
         }
@@ -121,11 +169,11 @@ struct FailoverSettingsView: View {
         HStack(spacing: 8) {
             Text(title).frame(maxWidth: .infinity, alignment: .leading)
             TextField("0", text: lower)
-                .frame(width: 80)
-                .accessibilityLabel(title + " · " + l.t("switch below", "перемикати нижче") + " · " + l.unitMbps)
-            TextField("0", text: recovery)
                 .frame(width: 90)
-                .accessibilityLabel(title + " · " + l.t("return at", "повернення") + " · " + l.unitMbps)
+                .accessibilityLabel(title + " · " + l.t("switch below", "переключить ниже") + " · " + l.unitMbps)
+            TextField("0", text: recovery)
+                .frame(width: 98)
+                .accessibilityLabel(title + " · " + l.t("return at", "вернуться от") + " · " + l.unitMbps)
         }
         .multilineTextAlignment(.center)
         .monospacedDigit()
@@ -139,15 +187,73 @@ struct FailoverSettingsView: View {
         draft = LimitDraft(rule)
     }
 
+    private var useSavedNetwork: Binding<Bool> {
+        Binding(get: { engine.settings.wireless.deviceID == HotspotDevice.savedNetworkID }, set: { saved in
+            var config = engine.settings.wireless
+            guard saved != (config.deviceID == HotspotDevice.savedNetworkID) else { return }
+            backupSSID = ""
+            config.enabled = true
+            config.deviceName = ""
+            config.deviceID = saved ? HotspotDevice.savedNetworkID : ""
+            engine.settings.wireless = config
+        })
+    }
+
+    private var canSaveBackup: Bool {
+        let config = engine.settings.wireless
+        let clearingOptionalWiFi = engine.settings.backupMode == .automatic && backupSSID.isEmpty
+        return engine.settings.backupMode != .device && config.usesSavedWiFi &&
+            (clearingOptionalWiFi || (HotspotDevice.validSavedName(backupSSID) && backupSSID != engine.settings.homeWiFiSSID)) &&
+            (!config.enabled || !backupSSID.utf8.elementsEqual(config.deviceName.utf8)) &&
+            !engine.isSwitching && !hotspot.isJoining
+    }
+
+    private func saveBackup() {
+        guard canSaveBackup else { return }
+        // Keep spaces and case exactly as entered. macOS stores the credentials.
+        var config = engine.settings.wireless
+        config.deviceName = backupSSID
+        config.enabled = true
+        engine.settings.wireless = config
+    }
+
+    private var savedNetwork: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                TextField(engine.settings.backupMode == .automatic
+                          ? l.t("Wi-Fi name (optional)", "Название сети (необязательно)")
+                          : l.t("Saved Wi-Fi name", "Название сохранённой сети"),
+                          text: $backupSSID)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel(l.t("Backup Wi-Fi name", "Название запасной сети"))
+                    .onSubmit { saveBackup() }
+                Button(l.saveButton) { saveBackup() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSaveBackup)
+            }
+            if !backupSSID.isEmpty && backupSSID == engine.settings.homeWiFiSSID {
+                note(l.t("The backup and home Wi-Fi names must differ.",
+                         "Основная и запасная сети должны отличаться."), warning: true)
+            } else if !backupSSID.isEmpty && !HotspotDevice.validSavedName(backupSSID) {
+                note(l.t("Enter a valid Wi-Fi name of up to 32 bytes.",
+                         "Проверь название сети. Максимум 32 байта."), warning: true)
+            } else if !backupSSID.utf8.elementsEqual(engine.settings.wireless.deviceName.utf8) {
+                note(l.t("Save to use the new network name.",
+                         "Сохрани новое название сети."), warning: true)
+            }
+        }
+    }
+
     private var selectedPhone: Binding<String> {
         Binding(get: { engine.settings.wireless.deviceID }, set: { id in
             var config = engine.settings.wireless
-            guard id != config.deviceID else { return }
+            guard config.deviceID != HotspotDevice.savedNetworkID, id != config.deviceID else { return }
             if id.isEmpty {
                 config.deviceName = ""
             } else if let device = hotspot.devices.first(where: { $0.id == id }) {
                 config.deviceName = device.name
             } else { return }
+            config.enabled = true
             config.deviceID = id
             engine.settings.wireless = config
         })
@@ -157,9 +263,9 @@ struct FailoverSettingsView: View {
         let config = engine.settings.wireless
         return HStack(spacing: 6) {
             Picker(l.t("iPhone", "iPhone"), selection: selectedPhone) {
-                Text(l.t("Choose a device", "Виберіть пристрій")).tag("")
+                Text(l.t("Choose a device", "Выбери iPhone")).tag("")
                 if !config.deviceID.isEmpty && !hotspot.devices.contains(where: { $0.id == config.deviceID }) {
-                    Text(config.deviceName + l.t(" · Nearby search…", " · Пошук…")).tag(config.deviceID)
+                    Text(config.deviceName + l.t(" · Nearby search…", " · Поиск…")).tag(config.deviceID)
                 }
                 ForEach(hotspot.devices) { device in
                     Text(device.name).tag(device.id)
@@ -174,47 +280,30 @@ struct FailoverSettingsView: View {
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
-            .help(l.t("Search again", "Пошук знову"))
-            .accessibilityLabel(l.t("Refresh nearby devices", "Оновити список пристроїв поруч"))
+            .help(l.t("Search again", "Повторить поиск"))
+            .accessibilityLabel(l.t("Refresh nearby devices", "Обновить список устройств"))
             .disabled(engine.isSwitching || hotspot.isJoining)
         }
     }
 
-    @ViewBuilder private var wirelessHelp: some View {
-        let config = engine.settings.wireless
-        if !hotspot.isAvailable {
-            note(l.t("Instant Hotspot is unavailable. You can still use iPhone USB.",
-                     "Instant Hotspot недоступний. Можна скористатися iPhone через USB."), warning: true)
-        } else if engine.settings.routingPolicy != .preferHome || engine.mode != .auto {
-            note(l.t("Enable Auto and Prefer home Wi-Fi for Instant Hotspot.",
-                     "Для Instant Hotspot увімкніть Auto та «Домашній Wi-Fi»."), warning: true)
-        } else if engine.settings.homeWiFiSSID.isEmpty || !engine.isWiFiLocationAuthorized {
-            note(l.t("Allow Location access and save the exact home Wi-Fi name above.",
-                     "Дозвольте геолокацію та збережіть точну назву домашнього Wi-Fi вище."), warning: true)
-        } else if config.deviceName == engine.settings.homeWiFiSSID {
-            note(l.t("Choose a home network different from the iPhone.",
-                     "Виберіть домашню мережу, відмінну від iPhone."), warning: true)
-        } else if config.deviceID.isEmpty || !hotspot.devices.contains(where: { $0.id == config.deviceID }) {
-            note(l.t("Keep your iPhone nearby with Wi-Fi and Bluetooth on. Use the same Apple Account and turn off Maximize Compatibility.",
-                     "Увімкніть Wi-Fi і Bluetooth на iPhone поруч. Використовуйте той самий обліковий запис Apple і вимкніть «Максимальну сумісність»."))
-        }
-    }
-
     private var wireless: some View {
-        let config = engine.settings.wireless
-        return VStack(alignment: .leading, spacing: 7) {
-            Toggle(l.t("iPhone via Instant Hotspot", "iPhone через Instant Hotspot"),
-                   isOn: $engine.settings.wireless.enabled)
-                .font(.system(size: 12, weight: .semibold))
-            if config.enabled {
-                devices
-                wirelessHelp
-                Stepper(l.t("Recheck home Wi-Fi · \(config.retryMinutes) min",
-                            "Перевіряти домашній Wi-Fi · \(config.retryMinutes) хв"),
-                        value: $engine.settings.wireless.retryMinutes, in: 1...60)
-                note(l.t("Each recheck briefly leaves the hotspot. Active calls may reconnect. Mobile data charges can apply.",
-                         "Кожна перевірка тимчасово від’єднує iPhone. Виклики можуть перерватися. Можлива плата за мобільний трафік."))
-                if !engine.wirelessStatus.isEmpty { note(engine.wirelessStatus) }
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(l.t("Backup Wi-Fi", "Запасная сеть Wi-Fi"))
+                Spacer(minLength: 0)
+                Picker(l.t("Backup method", "Способ подключения"), selection: useSavedNetwork) {
+                    Text(l.t("By name", "По имени")).tag(true)
+                    Text("Instant Hotspot").tag(false)
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+                .disabled(engine.isSwitching || hotspot.isJoining)
+            }
+            if engine.settings.wireless.usesSavedWiFi {
+                savedNetwork
+            } else {
+                devices.disabled(engine.isSwitching || hotspot.isJoining)
             }
         }
     }

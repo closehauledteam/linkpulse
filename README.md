@@ -1,13 +1,14 @@
-# LinkPulse 1.2.0 · Home Wi-Fi and iPhone
+# LinkPulse 1.2.1 · Home Wi-Fi and iPhone
 
 This fork of [LinkPulse](https://github.com/KaKyHaC/linkpulse) adds active upload tests, independent download and upload limits, and optional wireless failover to a nearby iPhone. The Wi-Fi network can use any ISP.
 
 ## Set up the Mac
 
 1. Run `./scripts/test.sh`, then `./scripts/build.sh` with the macOS command line tools. Copy `build/LinkPulse.app` to Applications. This local build is ad-hoc signed. Launch LinkPulse from Applications. It lives in the menu bar and opens Settings on first launch.
-2. Connect to the home Wi-Fi, allow Location access to identify its name, then click **Use current Wi-Fi**. Check the exact name before continuing. Choose **Auto** and **Prefer home Wi-Fi**.
+2. Connect to the home Wi-Fi, allow Location access to identify its name, then click **Use current Wi-Fi**. Check the exact name before continuing. Choose **Auto** and **Prefer primary Wi-Fi**.
 3. In **Switch on low speed**, set the lower and return limits in Mbps. Click **Apply** after editing. Set a lower limit to zero to ignore that direction.
-4. Choose one of the backup methods below. Use **Pause** to keep monitoring while suspending automatic switching. **Lock** also blocks manual switches.
+4. Choose the **Backup connection**. **Wi-Fi** switches only to the selected network. **Device** selects iPhone USB, Android USB or a specific network service. **USB → Wi-Fi** first checks a working USB phone and uses the selected Wi-Fi network if USB is unavailable. An orange indicator identifies a missing backup even when the primary link is healthy. During an outage, LinkPulse sends one reminder if the backup cannot be used.
+5. The interface supports English and Russian. On upgrade, the former Ukrainian preference migrates to Russian. Use **Pause** to keep monitoring while suspending automatic switching. **Lock** also blocks manual switches.
 
 | Trigger | Initial values |
 |---|---|
@@ -19,9 +20,11 @@ This fork of [LinkPulse](https://github.com/KaKyHaC/linkpulse) adds active uploa
 
 **USB** offers simultaneous monitoring. Turn on Personal Hotspot, plug in the iPhone, trust your Mac and turn off *Disable unless needed* for iPhone USB. This route uses the original LinkPulse account-wide administrator rule explained below. It is not installed during the build. With thresholds enabled and home selected, scheduled mobile tests are off by default. You can enable them and set a daily test budget for that link. Health probes verify that the backup can reach the internet.
 
-**Wireless** uses the iPhone picker under **iPhone via Instant Hotspot**. Use the same Apple Account, enable Wi-Fi and Bluetooth on both devices, and turn off Maximize Compatibility on iPhone. Select the phone on the Mac. No extra iOS app, administrator rule or saved hotspot password is needed. The home network must already be saved in macOS and protected with WPA2 or WPA3. The iPhone must support WPA3. The optional Apple Sharing interface is private and can change with macOS updates. If discovery is unavailable, use USB.
+**Saved Wi-Fi** accepts the exact name of a WPA2 or WPA3 Personal network, including a phone hotspot. Join it once in macOS, save it and return to your main Wi-Fi. LinkPulse uses the saved macOS profile without storing the password. It checks visibility about once a minute and when you click **Check**. Visibility alone does not establish internet access. **Test Wi-Fi switch** connects to the selected network, checks HTTPS, then tries to reconnect to the primary network. This test can interrupt calls and use mobile data.
 
-One Wi-Fi radio cannot test home and phone simultaneously. By default the Mac tries the saved home network every five minutes during a wireless session it started. If the home check fails, the app attempts to reconnect to the selected iPhone. The phone must still be nearby and discoverable. Changing networks can interrupt calls, VPN or SSH. Trying another network manually cancels automatic return. Avoid automatic rechecks during critical sessions by choosing Pause.
+**Instant Hotspot** is an additional method in the Wi-Fi picker. Use the same Apple Account, enable Wi-Fi and Bluetooth on both devices, and turn off Maximize Compatibility on iPhone. Select the phone on the Mac. No extra iOS app, administrator rule or saved hotspot password is needed. The home network must already be saved in macOS and protected with WPA2 or WPA3. The iPhone must support WPA3. The optional Apple Sharing interface is private and can change with macOS updates. If discovery is unavailable, use USB.
+
+One Wi-Fi radio cannot test home and phone simultaneously. By default the Mac tries the saved home network every five minutes during a wireless session it started. If the home check fails, the app attempts to reconnect to the selected backup. The backup must still be nearby and discoverable. Changing networks can interrupt calls, VPN or SSH. Trying another network manually cancels automatic return. Avoid automatic rechecks during critical sessions by choosing Pause.
 
 **Data use.** Every paired test downloads 512 KiB and sends up to 256 KiB of newly generated random data to Cloudflare by default. At 30-second intervals that is about 90 MiB per active hour per tested interface, plus protocol overhead and extra confirmations. Use the per-connection cap or a longer interval to reduce traffic. Manual tests override caps. A short transfer is an estimate, including server response time. Missing or invalid measurements never count as a successful recovery. Low Power Mode, disabled tests or exhausted budgets can delay decisions. IPv6-only networks are not supported.
 
@@ -31,7 +34,7 @@ The tests cover simulated wireless switching and recovery, transfer accounting, 
 
 ## Upstream features and screenshots
 
-The images below show the original 1.1.6 interface. In this fork the new transfer limits take precedence over the original relative-speed rule in **Prefer home Wi-Fi** when speed testing is enabled.
+The images below show the original 1.1.6 interface. In this fork the new transfer limits take precedence over the original relative-speed rule in **Prefer primary Wi-Fi** when speed testing is enabled.
 
 
 <p align="center">
@@ -60,7 +63,7 @@ The images below show the original 1.1.6 interface. In this fork the new transfe
 <table>
   <tr>
     <td align="center"><strong>Dashboard</strong></td>
-    <td align="center"><strong>Settings (EN / UK)</strong></td>
+    <td align="center"><strong>Settings</strong></td>
     <td align="center"><strong>USB Setup Guide &amp; FAQ</strong></td>
   </tr>
   <tr>
@@ -70,7 +73,7 @@ The images below show the original 1.1.6 interface. In this fork the new transfe
   </tr>
 </table>
 
-Українською — [панель моніторингу](docs/screenshots/dashboard-uk.png) · [налаштування](docs/screenshots/settings-uk.png)
+В этой версии доступны [панель состояния](docs/screenshots/dashboard-ru.png) и [настройки](docs/screenshots/settings-ru.png) на русском языке.
 
 ---
 

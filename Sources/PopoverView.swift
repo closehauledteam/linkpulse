@@ -21,7 +21,7 @@ enum ChartMetric: String, CaseIterable, Identifiable {
         case .ping: return l.chartPing
         case .speed: return "↓ " + l.chartSpeed
         case .loss: return l.metricLoss
-        case .jitter: return l.t("Jitter", "Джитер")
+        case .jitter: return l.t("Jitter", "Джиттер")
         }
     }
 }
@@ -111,16 +111,34 @@ public struct PopoverView: View {
     private func dashboardView(_ l: L10n) -> some View {
         VStack(spacing: 10) {
             headerBar(l)
-            readiness(l)
+            if engine.settings.routingPolicy == .preferHome {
+                selectedBackupStatus(l)
+            } else {
+                readiness(l)
+            }
+            if let prompt = engine.backupPrompt, engine.mode == .auto, !engine.isSwitching {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                    Text(prompt)
+                        .font(.system(size: 12, weight: .medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(9)
+                .background(Color.orange.opacity(0.13))
+                .cornerRadius(8)
+            }
             if let confirmed = engine.previousCrash {
                 IncidentBanner(engine: engine, confirmed: confirmed, l: l)
             }
 
-            if !engine.isAuthorized && backupChannels.contains(where: { $0.isSwitchable }) {
+            if !engine.isAuthorized && engine.settings.backupMode != .wifi &&
+                backupChannels.contains(where: { $0.isSwitchable && (engine.settings.routingPolicy != .preferHome ||
+                    engine.settings.matchesBackupDevice($0)) }) {
                 authorizationBanner(l)
             }
 
-            if let err = engine.lastError {
+            if let err = engine.lastError, err != engine.backupPrompt {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.orange)
@@ -156,6 +174,49 @@ public struct PopoverView: View {
         .padding(14)
     }
 
+    private func selectedBackupStatus(_ l: L10n) -> some View {
+        let unavailable = engine.backupUnavailable
+        let color: Color = unavailable ? .orange : .accentColor
+        let name = engine.backupLabel
+        let status = engine.backupStatusText
+        let detail = engine.backupDetail
+        return HStack(alignment: .center, spacing: 9) {
+            Image(systemName: unavailable ? "exclamationmark.triangle.fill" : "shield")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundColor(color)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(l.t("Backup", "Резерв") + " · " + name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(name)
+                Text(status)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(unavailable ? Color.primary : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail, !detail.isEmpty, detail != status, detail != engine.backupPrompt {
+                    Text(detail)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(3)
+                        .help(detail)
+                }
+                if engine.mode == .locked, let until = engine.lockUntil {
+                    Text(l.t("Locked until ", "Закреплено до ") + Self.timeFormatter.string(from: until))
+                        .font(.system(size: 10.5))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(l.t("Check", "Проверить")) { engine.checkBackups() }
+                .disabled(engine.isSwitching || engine.isProbing)
+                .controlSize(.small)
+                .fixedSize()
+        }
+        .padding(9)
+        .background(color.opacity(unavailable ? 0.14 : 0.07))
+        .cornerRadius(9)
+    }
+
     private func readiness(_ l: L10n) -> some View {
         let now = Date()
         let ttl = Double(engine.settings.pingIntervalSec * engine.lastBackupMultiplier + 8)
@@ -163,140 +224,121 @@ public struct PopoverView: View {
             $0.isSwitchable && $0.httpOK && $0.status == .healthy &&
             engine.settings.links[$0.policyKey]?.allowAutomatic != false &&
             now.timeIntervalSince($0.lastProbeAt ?? .distantPast) <= ttl
-        }.count
+        }
         let state: (String, Color) = {
-            if engine.isSwitching { return (l.t("Switching…", "Перемикання…"), .blue) }
+            if engine.isSwitching { return (l.t("Switching…", "Переключение…"), .blue) }
             if engine.mode == .locked {
-                return (l.t("Locked", "Зафіксовано") + (engine.lockUntil.map { " · " + Self.timeFormatter.string(from: $0) } ?? ""), .blue)
+                return (l.t("Current network locked", "Сеть закреплена") + (engine.lockUntil.map { " · " + Self.timeFormatter.string(from: $0) } ?? ""), .blue)
             }
-            if engine.mode != .auto { return (l.t("Monitoring only", "Лише моніторинг"), .secondary) }
-            if engine.settings.wireless.enabled && (!engine.isAuthorized || ready == 0) {
-                if engine.canReturnHome { return (l.t("Using iPhone", "Через iPhone"), .blue) }
-                if engine.settings.wireless.deviceID.isEmpty || engine.settings.homeWiFiSSID.isEmpty {
-                    return (l.t("Set up Instant Hotspot", "Налаштуйте Instant Hotspot"), .orange)
-                }
-                return (l.t("Instant Hotspot", "Instant Hotspot"), .blue)
-            }
-            if !engine.isAuthorized { return (l.t("Monitoring only", "Лише моніторинг"), .secondary) }
-            guard let active = engine.activeChannel else { return (l.t("No active route", "Немає маршруту"), .orange) }
+            if engine.mode != .auto { return (l.t("Monitoring only", "Только мониторинг"), .secondary) }
+            if engine.backupPrompt != nil { return (l.t("No available backup", "Резерв недоступен"), .orange) }
+            guard let active = engine.activeChannel else { return (l.t("No active route", "Нет подключения"), .orange) }
             if active.status == .offline && !engine.channels.contains(where: { $0.httpOK }) {
-                return (l.t("Offline", "Немає з’єднання"), .red)
+                return (l.t("Offline", "Нет интернета"), .red)
             }
-            if engine.lastError != nil { return (l.t("Switching needs attention", "Перевірте перемикання"), .orange) }
-            if !active.httpOK { return (l.t("Checking connection", "Перевірка з’єднання"), .orange) }
-            if ready == 0 && backupChannels.contains(where: { $0.isSwitchable && $0.httpOK && $0.status == .degraded }) {
-                return (l.t("Limited backup", "Слабкий резерв"), .orange)
+            if engine.lastError != nil { return (l.t("Check switching", "Проверьте переключение"), .orange) }
+            if !active.httpOK { return (l.t("Checking connection", "Проверяю соединение"), .orange) }
+            if active.kind == .iphoneUSB || active.kind == .androidUSB {
+                return (l.t("Using USB", "Интернет через USB"), .blue)
             }
-            if ready == 0 { return (l.t("No ready backup", "Немає готового резерву"), .orange) }
-            return (l.t("Protected · \(ready) ready", "Захищено · резервів \(ready)"), .green)
+            if engine.canReturnHome {
+                return (l.t("Using backup Wi-Fi", "Работает запасной Wi-Fi"), .blue)
+            }
+            if engine.isAuthorized && ready.contains(where: { $0.kind == .iphoneUSB || $0.kind == .androidUSB }) {
+                return (l.t("USB backup ready", "Резерв по USB готов"), .green)
+            }
+            if engine.isAuthorized && !ready.isEmpty {
+                return (l.t("Backup ready", "Резерв готов"), .green)
+            }
+            if engine.settings.wirelessReady {
+                // A saved name alone does not establish current reachability.
+                return (l.t("Backup Wi-Fi configured", "Запасной Wi-Fi настроен"), .blue)
+            }
+            if engine.settings.wireless.enabled && engine.settings.routingPolicy == .preferHome {
+                return (l.t("Set up backup", "Выберите запасную сеть"), .orange)
+            }
+            if backupChannels.contains(where: { $0.isSwitchable && $0.httpOK && $0.status == .degraded }) {
+                return (l.t("Limited backup", "Слабый резервный канал"), .orange)
+            }
+            return (l.t("No ready backup", "Нет готового резерва"), .secondary)
         }()
         return HStack {
             Label(state.0, systemImage: "shield").foregroundColor(state.1)
             Spacer()
-            Button(l.t("Check now", "Перевірити")) { engine.checkBackups() }
+            Button(l.t("Check connection", "Проверить связь")) { engine.checkBackups() }
                 .disabled(engine.isProbing || engine.isSwitching)
-                .controlSize(.mini)
+                .controlSize(.small)
         }.font(.system(size: 11, weight: .medium))
     }
 
     // MARK: - Header
 
     private func headerBar(_ l: L10n) -> some View {
-        ZStack {
-            // Centered 3-mode pill
-            HStack(spacing: 2) {
-                modeIconButton(
-                    targetMode: .auto,
-                    icon: "arrow.triangle.2.circlepath",
-                    tooltip: l.tooltipAuto
+        VStack(spacing: 9) {
+            HStack(spacing: 6) {
+                PulsingStatusDot(
+                    color: HealthColor.swiftUIColor(score: engine.activeChannel?.score ?? 0,
+                                                    status: engine.activeChannel?.status ?? .probing),
+                    isProbing: engine.isProbing,
+                    size: 8
                 )
-                modeIconButton(
-                    targetMode: .locked,
-                    icon: "lock.fill",
-                    tooltip: l.tooltipLock
-                )
-                .contextMenu {
-                    ForEach([15, 30, 60, 120], id: \.self) { minutes in
-                        Button("\(minutes) " + l.t("min", "хв")) { engine.setMode(.locked, minutes: minutes) }
-                    }
+                Text("LinkPulse").font(.system(size: 14, weight: .bold))
+                Spacer(minLength: 0)
+                Button(action: { engine.runSpeedtestNow() }) {
+                    Label(l.t("Test speed", "Замер"), systemImage: "bolt.fill")
+                        .foregroundColor(engine.isRunningSpeedtest ? .yellow : .primary)
                 }
-                modeIconButton(
-                    targetMode: .paused,
-                    icon: "pause.fill",
-                    tooltip: l.tooltipPause
-                )
+                .disabled(engine.isRunningSpeedtest || engine.isSwitching)
+                .help(l.tooltipSpeedtest)
+                if engine.settings.enableRouteDiagnostics {
+                    Button(action: { tab = .routeTrace }) {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                    }.help(l.routeDiagToggle)
+                }
+                Button(action: { tab = .guide }) {
+                    Image(systemName: "questionmark.circle")
+                }.help(l.tooltipGuide)
+                Button(action: { tab = .settings }) {
+                    Label(l.settingsTitle, systemImage: "gearshape")
+                }.help(l.tooltipSettings)
+            }
+            .font(.system(size: 11, weight: .medium))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .lineLimit(1)
+
+            HStack(spacing: 2) {
+                modeButton(.auto, l.t("Auto", "Авто"), "arrow.triangle.2.circlepath", l.tooltipAuto)
+                modeButton(.locked, l.t("Lock network", "Закрепить"), "lock.fill", l.tooltipLock)
+                    .contextMenu {
+                        ForEach([15, 30, 60, 120], id: \.self) { minutes in
+                            Button("\(minutes) " + l.t("min", "мин")) { engine.setMode(.locked, minutes: minutes) }
+                        }
+                    }
+                modeButton(.paused, l.t("Pause", "Пауза"), "pause.fill", l.tooltipPause)
             }
             .padding(2)
             .background(Color.primary.opacity(0.08))
             .cornerRadius(7)
-
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    let activeScore = engine.activeChannel?.score ?? 0
-                    let activeStatus = engine.activeChannel?.status ?? .probing
-                    PulsingStatusDot(
-                        color: HealthColor.swiftUIColor(score: activeScore, status: activeStatus),
-                        isProbing: engine.isProbing,
-                        size: 8
-                    )
-                    Text("LinkPulse")
-                        .font(.system(size: 14, weight: .bold))
-                }
-
-                Spacer()
-
-                HStack(spacing: engine.settings.enableRouteDiagnostics ? 4 : 6) {
-                    Button(action: { engine.runSpeedtestNow() }) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(engine.isRunningSpeedtest ? .yellow : .primary)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(engine.isRunningSpeedtest || engine.isSwitching)
-                    .help(l.tooltipSpeedtest)
-
-                    if engine.settings.enableRouteDiagnostics {
-                        Button(action: { tab = .routeTrace }) {
-                            Image(systemName: "point.3.connected.trianglepath.dotted")
-                                .font(.system(size: 11.5))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help(l.routeDiagToggle)
-                    }
-
-                    Button(action: { tab = .guide }) {
-                        Image(systemName: "questionmark.circle")
-                            .font(.system(size: 12))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help(l.tooltipGuide)
-
-                    Button(action: { tab = .settings }) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 12))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help(l.tooltipSettings)
-                }
-            }
         }
     }
 
-    private func modeIconButton(targetMode: FailoverMode, icon: String, tooltip: String) -> some View {
-        let isSelected = (engine.mode == targetMode)
-        return Button(action: { engine.setMode(targetMode) }) {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: isSelected ? .bold : .medium))
-                .foregroundColor(isSelected ? .white : .secondary)
-                .frame(width: 28, height: 22)
-                .background(isSelected ? Color.accentColor : Color.clear)
-                .cornerRadius(5)
+    private func modeButton(_ mode: FailoverMode, _ title: String, _ icon: String, _ tooltip: String) -> some View {
+        let selected = engine.mode == mode
+        return Button(action: { engine.setMode(mode) }) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                Text(title)
+            }
+            .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+            .foregroundColor(selected ? .white : .primary)
+            .frame(maxWidth: .infinity, minHeight: 24)
+            .background(selected ? Color.accentColor : Color.clear)
+            .cornerRadius(5)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(tooltip)
     }
 
@@ -309,19 +351,17 @@ public struct PopoverView: View {
                 .foregroundColor(.accentColor)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(l.t("USB and Ethernet switching", "Перемикання USB та Ethernet"))
+                Text(l.t("USB and Ethernet switching", "Переключение на USB и Ethernet"))
                     .font(.system(size: 11.5, weight: .semibold))
-                Text(l.t("Grant permission to change network priority. Instant Hotspot does not require it.",
-                         "Дозвольте змінювати пріоритет мереж. Для Instant Hotspot цей дозвіл не потрібен."))
+                Text(l.t("Review system permissions in Settings. Wi-Fi switching works without them.",
+                         "Проверьте разрешения в настройках. Для перехода между сетями Wi-Fi они не нужны."))
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
             }
 
             Spacer()
 
-            Button(l.authAllow) {
-                Task { await engine.authorizeSystemSwitching() }
-            }
+            Button(l.settingsTitle) { tab = .settings }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
         }
@@ -402,7 +442,7 @@ public struct PopoverView: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { scoreDetails.toggle() }
-                    .help(l.t("Show score details", "Показати складові оцінки"))
+                    .help(l.t("Show score details", "Показать оценку связи"))
                 }
             }
 
@@ -424,17 +464,17 @@ public struct PopoverView: View {
 
             HStack(spacing: 5) {
                 metricBox(
-                    title: l.t("Download", "Вхідна"),
+                    title: l.t("Download", "Приём"),
                     value: formatSpeed(ch.speedMbps, unit: l.unitMbps),
                     icon: "arrow.down"
                 )
-                .help(ch.lastSpeedTestAt?.formatted() ?? l.t("No download result", "Немає даних про вхідну швидкість"))
+                .help(ch.lastSpeedTestAt?.formatted() ?? l.t("No download result", "Приём ещё не измерен"))
                 metricBox(
-                    title: l.t("Upload", "Вихідна"),
+                    title: l.t("Upload", "Отдача"),
                     value: formatSpeed(ch.uploadMbps, unit: l.unitMbps),
                     icon: "arrow.up"
                 )
-                .help(ch.lastUploadTestAt?.formatted() ?? l.t("No upload result", "Немає даних про вихідну швидкість"))
+                .help(ch.lastUploadTestAt?.formatted() ?? l.t("No upload result", "Отдача ещё не измерена"))
                 metricBox(
                     title: l.metricPing,
                     value: ch.avgPingMs.map { "\(Metric.rounded($0)) \(l.unitMs)" } ?? "—",
@@ -486,39 +526,58 @@ public struct PopoverView: View {
 
     // MARK: - Backup Channels
 
-    private func backupChannelsSection(_ l: L10n) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(engine.settings.wireless.enabled ? l.t("Backups", "Резерв") : l.backupChannelsHeader(backupChannels.count))
-                    .font(.system(size: 11.5, weight: .semibold))
+    @ViewBuilder private func backupChannelsSection(_ l: L10n) -> some View {
+        if engine.settings.routingPolicy == .preferHome {
+            selectedChannels(l)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(l.backupChannelsHeader(backupChannels.count))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                    if engine.lastBackupMultiplier > 1 && !backupChannels.isEmpty {
+                        Text(l.ecoMultiplierBadge(engine.lastBackupMultiplier))
+                            .font(.system(size: 9, weight: .medium))
+                            .help(l.ecoMultiplierTooltip)
+                    }
+                    Spacer()
+                    if engine.isProbing || engine.isRunningSpeedtest {
+                        Text(engine.isRunningSpeedtest ? l.speedTestRunning : l.probingRunning)
+                            .font(.system(size: 10.5)).foregroundColor(.secondary)
+                    }
+                }
+                ForEach(backupChannels) { ch in backupChannelRow(ch, l: l) }
+                if backupChannels.isEmpty && engine.backupPrompt == nil { noBackupHint(l) }
+            }
+        }
+    }
+
+    private func selectedChannels(_ l: L10n) -> some View {
+        let mode = engine.settings.backupMode
+        let devices = backupChannels.filter { mode != .wifi && engine.settings.matchesBackupDevice($0) }
+        let manual = backupChannels.filter { ch in
+            !(mode == .device && ch.kind == .wifi) &&
+                !devices.contains(where: { $0.interfaceName == ch.interfaceName })
+        }
+        return VStack(alignment: .leading, spacing: 6) {
+            if mode == .automatic && engine.settings.wirelessReady {
+                Text(l.t("Priority · Phone via USB → Backup Wi-Fi",
+                         "Приоритет · Телефон по USB → Запасной Wi-Fi"))
+                    .font(.system(size: 11))
                     .foregroundColor(.secondary)
-
-                if engine.lastBackupMultiplier > 1 && !backupChannels.isEmpty {
-                    Text(l.ecoMultiplierBadge(engine.lastBackupMultiplier))
-                        .font(.system(size: 9, weight: .medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.primary.opacity(0.08))
-                        .foregroundColor(.secondary)
-                        .cornerRadius(4)
-                        .help(l.ecoMultiplierTooltip)
-                }
-
-                Spacer()
-                if engine.isProbing || engine.isRunningSpeedtest {
-                    Text(engine.isRunningSpeedtest ? l.speedTestRunning : l.probingRunning)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
-                }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.86)
             }
-
-            ForEach(backupChannels) { ch in
-                backupChannelRow(ch, l: l)
-            }
-            if engine.settings.wireless.enabled || engine.canReturnHome {
+            ForEach(devices) { ch in backupChannelRow(ch, l: l) }
+            if mode != .device && (engine.canReturnHome || mode == .automatic && engine.settings.wirelessReady) {
                 wirelessRow(l)
-            } else if backupChannels.isEmpty {
-                noBackupHint(l)
+            }
+            if !manual.isEmpty {
+                DisclosureGroup(l.t("Manual connections", "Подключить вручную")) {
+                    ForEach(manual) { ch in backupChannelRow(ch, l: l) }
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .padding(.vertical, 4)
             }
         }
     }
@@ -526,14 +585,16 @@ public struct PopoverView: View {
     private func wirelessRow(_ l: L10n) -> some View {
         let name = engine.settings.wireless.deviceName
         return HStack(spacing: 8) {
-            Image(systemName: "iphone")
+            Image(systemName: engine.settings.wireless.usesSavedWiFi ? "wifi" : "iphone")
                 .font(.system(size: 16)).foregroundColor(.accentColor)
             VStack(alignment: .leading, spacing: 3) {
-                Text(name.isEmpty ? "Instant Hotspot" : name)
+                Text(name.isEmpty ? l.t("Wireless backup", "Запасной Wi-Fi") : name)
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
                 Text(engine.wirelessStatus.isEmpty
-                    ? l.t("Choose your iPhone in Settings", "Виберіть iPhone в налаштуваннях")
+                    ? (engine.settings.wirelessReady
+                        ? (engine.settings.wireless.usesSavedWiFi ? l.t("By Wi-Fi name", "По имени сети") : "Instant Hotspot")
+                        : l.t("Choose a backup in Settings", "Выберите сеть в настройках"))
                     : engine.wirelessStatus)
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
@@ -541,7 +602,7 @@ public struct PopoverView: View {
             }
             Spacer(minLength: 0)
             if engine.canReturnHome {
-                Button(l.t("Try home Wi-Fi", "Перевірити Wi-Fi")) { engine.returnHomeNow() }
+                Button(l.t("Try main Wi-Fi", "К основной сети")) { engine.returnHomeNow() }
                     .disabled(engine.mode == .locked || engine.isSwitching)
             } else {
                 Button(l.settingsTitle) { tab = .settings }
@@ -666,10 +727,10 @@ public struct PopoverView: View {
                 .font(.system(size: 15))
                 .foregroundColor(.blue)
             VStack(alignment: .leading, spacing: 2) {
-                Text(l.t("Add a backup connection", "Додати резервне з’єднання"))
+                Text(l.t("Add a backup connection", "Настройка резерва"))
                     .font(.system(size: 11.5, weight: .semibold))
-                Text(l.t("Choose an iPhone for Instant Hotspot or connect it via USB.",
-                         "Виберіть iPhone для Instant Hotspot або під’єднайте його через USB."))
+                Text(l.t("Choose another Wi-Fi network or connect a phone by USB.",
+                         "Выберите другую сеть Wi-Fi или подключите телефон по USB."))
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -734,7 +795,7 @@ public struct PopoverView: View {
 
     private func footerBar(_ l: L10n) -> some View {
         HStack {
-            Text(l.t("Tests today", "Тести сьогодні") + String(format: " · %.1f MiB", engine.testBytes.values.reduce(0.0) { $0 + Double($1) } / 1048576))
+            Text(l.t("Tests today", "Замеры сегодня") + String(format: " · %.1f MiB", engine.testBytes.values.reduce(0.0) { $0 + Double($1) } / 1048576))
             Spacer()
             Button(action: onQuitAndRestore) {
                 Label(l.quitAndRestore, systemImage: "power")
