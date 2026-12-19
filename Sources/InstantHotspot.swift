@@ -23,6 +23,7 @@ struct HotspotDevice: Identifiable, Hashable {
 enum HotspotFailure: LocalizedError {
     case unavailable, noDevice, timeout, wake, busy, location, radio, changed, unknownHome
     case unknownPhone, sameNetwork, scan, noNetwork, security, instantSecurity, association, verification
+    case noRoute, noInternet, slowHome
 
     var errorDescription: String? {
         switch self {
@@ -41,8 +42,11 @@ enum HotspotFailure: LocalizedError {
         case .noNetwork: return "The Wi-Fi network is out of range."
         case .security: return "Use a network secured with WPA2 or WPA3 Personal."
         case .instantSecurity: return "Instant Hotspot requires WPA3. Disable Maximize Compatibility."
-        case .association: return "macOS could not join the selected network."
-        case .verification: return "The requested Wi-Fi association could not be verified."
+        case .association: return "Mac could not join this Wi-Fi. Connect once in the Wi-Fi menu and check the password."
+        case .verification: return "Mac could not verify the Wi-Fi network or its security."
+        case .noRoute: return "Wi-Fi connected, but the Mac did not get an IPv4 address or a working route."
+        case .noInternet: return "Wi-Fi connected, but the internet check failed."
+        case .slowHome: return "Primary Wi-Fi has not passed the speed check yet."
         }
     }
 
@@ -64,8 +68,11 @@ enum HotspotFailure: LocalizedError {
         case .noNetwork: return "Mac не видит эту сеть Wi-Fi."
         case .security: return "Нужна сеть с защитой WPA2 или WPA3 Personal."
         case .instantSecurity: return "Для Instant Hotspot нужен WPA3. Выключи «Максимальную совместимость»."
-        case .association: return "Mac не смог подключиться к выбранной сети."
-        case .verification: return "Не удалось подтвердить подключение к интернету."
+        case .association: return "Mac не подключился к сети. Выбери её в меню Wi-Fi и проверь пароль."
+        case .verification: return "Mac не смог подтвердить имя или защиту сети Wi-Fi."
+        case .noRoute: return "Wi-Fi подключён, но Mac не получил IPv4-адрес или маршрут в интернет."
+        case .noInternet: return "Wi-Fi подключён, но проверка интернета не прошла."
+        case .slowHome: return "Основная сеть пока не прошла проверку скорости."
         }
     }
 }
@@ -331,8 +338,13 @@ private enum RadioJoin: Sendable {
             }
         }
         // The helper's exit status alone is not evidence that the join succeeded.
-        for _ in 0..<20 {
-            if wifi.ssidData() == bytes {
+        var sawTarget = false
+        for _ in 0..<48 {
+            try Task.checkCancellation()
+            guard wifi.powerOn() else { throw HotspotFailure.radio }
+            let active = wifi.ssidData()
+            if active == bytes {
+                sawTarget = true
                 let security = wifi.security()
                 let expected = target.bssid?.lowercased()
                 let observed = wifi.bssid()?.lowercased()
@@ -346,10 +358,12 @@ private enum RadioJoin: Sendable {
                     if previous != bytes && wifi.ssidData() == bytes { wifi.disassociate() }
                     throw key == nil ? HotspotFailure.security : HotspotFailure.instantSecurity
                 }
+            } else if let active, active != previous {
+                throw HotspotFailure.changed
             }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
-        throw HotspotFailure.verification
+        throw sawTarget ? HotspotFailure.verification : HotspotFailure.association
     }
 
     // CoreWLAN scans are synchronous. Keep the whole check off the main actor,

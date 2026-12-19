@@ -71,7 +71,10 @@ struct FailoverSettingsView: View {
                     Button(l.t("Test Wi-Fi switch…", "Пробное переключение Wi-Fi…")) { confirmTrial = true }
                 }
             }
-            if let message = engine.trialMessage { note(message) }
+            if let message = engine.trialMessage,
+               engine.backupDetail.map({ !message.hasSuffix($0) }) ?? true {
+                note(message)
+            }
             Divider()
             limits
             Picker(l.t("Speed check", "Проверять скорость"), selection: $engine.settings.speedtestIntervalSec) {

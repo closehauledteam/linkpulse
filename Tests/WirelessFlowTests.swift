@@ -8,6 +8,16 @@ private final class SimulatedRadio: HotspotRouting {
     var usb = false
     var usbActive = false
     var scanCount = 0
+    var routeDelay = 0
+    var missingRoutes = 0
+    var httpsFailures = 0
+    var backupChecks = 0
+    func httpsOK() -> Bool {
+        // Both networks share en0. Home probes must not consume backup failures.
+        guard ssid == "Phone" else { return true }
+        backupChecks += 1
+        return backupChecks > httpsFailures
+    }
     func verifyBackup(home: String, backup: String) async throws {
         scanCount += 1
         if let wifiProblem { throw wifiProblem }
@@ -36,10 +46,12 @@ private final class SimulatedRadio: HotspotRouting {
         log.append(ssid)
     }
     func discover() -> [DiscoveredInterface] {
+        let waitingForRoute = ssid == "Phone" && missingRoutes < routeDelay
+        if waitingForRoute { missingRoutes += 1 }
         var networks = [DiscoveredInterface(interfaceName: "en0", serviceName: "Wi-Fi", hardwarePort: "Wi-Fi",
             ipAddress: ssid == "Home" ? "192.168.0.2" : "172.20.10.2",
             gateway: ssid == "Home" ? "192.168.0.1" : "172.20.10.1", ssid: ssid,
-            kind: .wifi, isPrimaryDefaultRoute: !usbActive)]
+            kind: .wifi, isPrimaryDefaultRoute: !usbActive && !waitingForRoute)]
         if usb {
             networks.append(DiscoveredInterface(interfaceName: "en5", serviceName: "iPhone USB",
                 hardwarePort: "iPhone USB", ipAddress: "172.20.10.3", gateway: "172.20.10.1",
@@ -50,12 +62,15 @@ private final class SimulatedRadio: HotspotRouting {
 }
 
 private actor SimulatedTransfer: ChannelProbing {
+    private let radio: SimulatedRadio?
+    init(radio: SimulatedRadio? = nil) { self.radio = radio }
     var upload = 1.0
     func restore() { upload = 8 }
     func probeHealth(interface: String, targetHost: String, packetCount: Int) async -> HealthProbeResult {
-        .init(interfaceName: interface,
+        let online = await radio?.httpsOK() ?? true
+        return .init(interfaceName: interface,
               ping: .init(transmitted: 2, received: 2, packetLossPct: 0, minMs: 15, avgMs: 20, maxMs: 25, jitterMs: 4),
-              httpOK: true, ttfbMs: 35)
+              httpOK: online, ttfbMs: online ? 35 : nil)
     }
     func probeSpeed(interface: String, sizeKB: Int) async -> SpeedProbeResult {
         .init(interfaceName: interface, speedMbps: 80, bytesDownloaded: 1024, uploadMbps: interface == "en0" ? upload : 10, bytesUploaded: 512)
@@ -66,7 +81,69 @@ private actor SimulatedTransfer: ChannelProbing {
 func testWirelessFlow() async {
     await exerciseBackup(saved: false)
     await exerciseBackup(saved: true)
+    await exerciseBackup(saved: true, lowPower: true)
     await testBackupSelection()
+    await trialSavedWiFi(joinFailure: .association, expecting: .association)
+    await trialSavedWiFi(routeDelay: 20, expecting: .noRoute)
+    await trialSavedWiFi(routeDelay: 4, httpsFailures: 2, expecting: nil)
+    await trialSavedWiFi(httpsFailures: 3, expecting: .noInternet)
+}
+
+@MainActor
+private func trialSavedWiFi(joinFailure: HotspotFailure? = nil, routeDelay: Int = 0,
+                            httpsFailures: Int = 0, expecting failure: HotspotFailure?) async {
+    let suite = "LinkPulse.Trial.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = SettingsStore(defaults: defaults)
+    var prefs = AppSettings.default
+    prefs.language = .ru
+    prefs.homeWiFiSSID = "Home"
+    prefs.backupMode = .wifi
+    prefs.wireless = .init(enabled: true, deviceID: HotspotDevice.savedNetworkID, deviceName: "Phone")
+    store.saveSettings(prefs)
+    let mock = SimulatedRadio()
+    mock.routeDelay = routeDelay
+    mock.httpsFailures = httpsFailures
+    let transfers = SimulatedTransfer(radio: mock)
+    await transfers.restore()
+    let engine = FailoverEngine(store: store, prober: transfers, powerMode: { false },
+                                radio: mock, clock: { mock.time }, discover: { mock.discover() })
+    defer { engine.stop() }
+    await engine.runProbeCycle(forceSpeedtest: false)
+    for _ in 0..<120 {
+        if engine.canTryWiFi && !engine.isRunningSpeedtest { break }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    // Let discovery succeed, then fail only the actual association if requested.
+    mock.wifiProblem = joinFailure
+    engine.tryWiFiAndReturn()
+    for _ in 0..<200 {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+        if !engine.isSwitching && !engine.isProbing && !engine.isRunningSpeedtest { break }
+    }
+    let stage = failure.map { String(describing: $0) } ?? "delayed success"
+    expect(mock.savedRequests == ["Phone"] && mock.ssid == "Home" &&
+           !engine.canReturnHome && !engine.isSwitching && engine.activeChannel?.ssid == "Home",
+           "Trial \(stage) finishes on the original Wi-Fi without a pending session")
+    expect(mock.log == (joinFailure == nil ? ["Phone", "Home"] : []),
+           "Trial \(stage) restores Home only after associating with Phone")
+    expect(mock.missingRoutes == routeDelay && mock.backupChecks == (httpsFailures > 0 ? 3 : 0),
+           "Trial \(stage) counts route waits and backup HTTPS attempts separately")
+    if let failure {
+        let reason = failure.message(L10n(lang: .ru))
+        expect(engine.events.isEmpty && engine.wifiCheck == .failed(failure) && engine.backupUnavailable,
+               "Trial \(stage) keeps a failure warning without recording a verified switch")
+        expect(engine.trialMessage?.contains(reason) == true && engine.backupDetail?.contains(reason) == true,
+               "Trial \(stage) shows the specific Russian failure reason")
+        engine.settings.language = .en
+        expect(engine.trialMessage?.contains(failure.message(engine.l10n)) == true,
+               "Trial \(stage) updates its result after changing language")
+    } else {
+        expect(engine.events.map(\.toName) == ["Home", "Phone"] && !engine.backupUnavailable &&
+               engine.trialMessage?.contains("Home → Phone → Home") == true,
+               "The third HTTPS attempt succeeds after four route waits and the trial returns home")
+    }
 }
 
 @MainActor
@@ -142,7 +219,7 @@ private func testBackupSelection() async {
 }
 
 @MainActor
-private func exerciseBackup(saved: Bool) async {
+private func exerciseBackup(saved: Bool, lowPower: Bool = false) async {
     let suite = "LinkPulse.WirelessTests.\(UUID())"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -155,7 +232,7 @@ private func exerciseBackup(saved: Bool) async {
     let mock = SimulatedRadio()
     if saved { mock.devices = [] }
     let transfers = SimulatedTransfer()
-    let engine = FailoverEngine(store: store, prober: transfers, powerMode: { false },
+    let engine = FailoverEngine(store: store, prober: transfers, powerMode: { lowPower },
                                 radio: mock, clock: { mock.time }, discover: { mock.discover() })
     defer { engine.stop() }
     func tick(force: Bool = false) async {
@@ -172,6 +249,10 @@ private func exerciseBackup(saved: Bool) async {
            "Upload and download reach the live channel")
     await tick()
     expect(mock.log.isEmpty, "A health-only cycle cannot confirm a low upload")
+    if lowPower {
+        expect(engine.activeChannel.map { engine.speedStates[$0.historyID]?.phase == .scheduled } == true,
+               "Low power preserves scheduled tests for a primary network with automatic speed limits")
+    }
     await tick(force: true)
     expect(engine.testBytes["ssid:Home"] == 3072, "Charge both directions to the originating network")
     await tick()

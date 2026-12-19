@@ -57,7 +57,22 @@ public final class FailoverEngine: ObservableObject {
     private var clock: () -> Date = Date.init
     @Published private(set) var wirelessStatus = ""
     @Published private(set) var backupPrompt: String?
-    @Published private(set) var trialMessage: String?
+    private enum Trial {
+        case connecting, returning, passed, failed(HotspotFailure, returning: Bool)
+    }
+    @Published private var trial: Trial?
+    var trialMessage: String? {
+        let home = settings.homeWiFiSSID
+        let backup = settings.wireless.deviceName
+        switch trial {
+        case .none: return nil
+        case .connecting: return l10n.t("Connecting to ", "Подключаюсь к ") + backup + "…"
+        case .returning: return l10n.t("Internet verified. Returning to ", "Интернет проверен. Возвращаюсь к ") + home + "…"
+        case .passed: return home + " → " + backup + " → " + home + " · " + l10n.t("Internet verified", "Интернет проверен")
+        case .failed(let reason, let returning):
+            return (returning ? home : backup) + " · " + reason.message(l10n)
+        }
+    }
     enum WiFiCheck: Equatable { case pending, visible, failed(HotspotFailure) }
     @Published private(set) var wifiCheck = WiFiCheck.pending
     private var scanTask: Task<Void, Never>?
@@ -93,7 +108,7 @@ public final class FailoverEngine: ObservableObject {
                 if radioSession?.matches(settings) == false { radioSession = nil }
             }
             if changedBackup {
-                trialMessage = nil
+                trial = nil
                 wirelessStatus = ""
                 wirelessCooldown = .distantPast
                 resetBackupScan()
@@ -754,8 +769,10 @@ public final class FailoverEngine: ObservableObject {
             else if !manual && !ch.httpOK { state.phase = .offline }
             else if !manual && !Self.shouldTest(ch, settings: settings, manual: false,
                 used: testBytes[ch.policyKey] ?? 0, last: nil, now: now, multiplier: multiplier) { state.phase = .budget }
-            // One initial attempt on the active connection is allowed in Low Power Mode.
-            else if !manual && lowPower && !(ch.isActive && state.lastAttempt == nil) { state.phase = .power }
+            // Stopping the paired tests on the primary link would silently disable
+            // speed failover and prevent a return from mobile data on battery.
+            else if !manual && lowPower && !(mode == .auto && ch.limitedHome(settings)) &&
+                !(ch.isActive && state.lastAttempt == nil) { state.phase = .power }
             else if !manual && (emergencyBadStreak > 0 ||
                 (!ch.limitedHome(settings) && now.timeIntervalSince(lastDownloadEnded) > 2 * Double(settings.pingIntervalSec) &&
                  (discovery.receiveRates[ch.interfaceName] ?? 0) >= 10)) { state.phase = .busy }
@@ -1134,21 +1151,26 @@ extension FailoverEngine {
     func tryWiFiAndReturn() {
         guard canTryWiFi, !sleeping, !stopped else { return }
         let home = settings.homeWiFiSSID
-        let backup = settings.wireless.deviceName
         guard radio.currentSSID() == home else { return }
-        trialMessage = l10n.t("Testing round trip…", "Проверяю переход и возврат…")
+        trial = .connecting
         launchRadio {
+            var returning = false
             do {
                 try await self.connectPhone(home: home, reason: self.l10n.t("Test switch", "Пробное переключение"))
                 guard let session = self.radioSession else { throw HotspotFailure.changed }
+                returning = true
+                self.trial = .returning
                 try await self.checkHome(session, manual: true)
-                self.trialMessage = home + " → " + backup + " → " + home + " · " +
-                    self.l10n.t("Internet verified", "Интернет проверен")
+                self.trial = .passed
             } catch {
-                if !Task.isCancelled {
-                    self.trialMessage = (error as? HotspotFailure)?.message(self.l10n) ?? error.localizedDescription
-                    if self.radio.currentSSID() == home {
-                        self.wifiCheck = .failed(error as? HotspotFailure ?? .verification)
+                if Task.isCancelled {
+                    self.trial = nil
+                } else {
+                    let reason = error as? HotspotFailure ?? .verification
+                    self.trial = .failed(reason, returning: returning)
+                    if !returning && self.radio.currentSSID() == home {
+                        self.wifiCheck = .failed(reason)
+                        self.nextScan = self.clock().addingTimeInterval(30)
                     }
                 }
                 throw error
@@ -1302,23 +1324,29 @@ extension FailoverEngine {
 
     // Wait for DHCP, the matching SSID and the new physical default route.
     private func checkedWiFi(_ ssid: String) async throws -> DiscoveredInterface {
-        for attempt in 0..<12 {
+        // Waiting for DHCP must not consume any of the three HTTPS attempts.
+        var probes = 0
+        var waitingForRoute = 0
+        while waitingForRoute < 20 {
             try Task.checkCancellation()
             if let current = radio.currentSSID(), current != ssid { throw HotspotFailure.changed }
             discovery.invalidate()
             if let item = await discover().first(where: {
                 $0.kind == .wifi && $0.isPrimaryDefaultRoute && $0.ssid == ssid
             }), !item.ipAddress.hasPrefix("169.254.") {
+                probes += 1
                 let check = await prober.probeHealth(interface: item.interfaceName,
                     targetHost: settings.pingTargetHost, packetCount: 2)
                 try Task.checkCancellation()
                 guard radio.currentSSID() == ssid else { throw HotspotFailure.changed }
                 if check.httpOK { return item }
-                if attempt >= 2 { break }
+                if probes == 3 { throw HotspotFailure.noInternet }
+            } else {
+                waitingForRoute += 1
             }
-            try await Task.sleep(nanoseconds: 650_000_000)
+            try await Task.sleep(nanoseconds: injectedRadio == nil ? 650_000_000 : 1_000_000)
         }
-        throw HotspotFailure.verification
+        throw HotspotFailure.noRoute
     }
 
     private func makeSession(phone: String, home: String) -> WirelessSession {
@@ -1367,9 +1395,9 @@ extension FailoverEngine {
             let policy = settings.links[key] ?? LinkPolicy()
             if !manual && settings.thresholdPolicy && policy.automaticTests {
                 refreshUsage()
-                guard !lowPower, policy.dailyMiB == 0 ||
+                guard policy.dailyMiB == 0 ||
                     (testBytes[key] ?? 0) <= policy.dailyMiB * 1048576 - settings.transferBytes else {
-                    throw HotspotFailure.verification
+                    throw HotspotFailure.slowHome
                 }
                 let pair = await prober.probeSpeed(interface: item.interfaceName, sizeKB: settings.speedtestSizeKB)
                 accountTransfer(pair, key: key)
@@ -1377,7 +1405,7 @@ extension FailoverEngine {
                 guard radio.currentSSID() == home else { throw HotspotFailure.changed }
                 let test = settings.limits.classify(download: pair.failure == nil ? pair.speedMbps : nil,
                                                     upload: pair.uploadFailure == nil ? pair.uploadMbps : nil)
-                guard test == .recovered else { throw HotspotFailure.verification }
+                guard test == .recovered else { throw HotspotFailure.slowHome }
             }
             radioSession = nil
             recordWirelessSwitch(from: session.phoneSSID, to: home, reason: l10n.reasonHomeRecovered)
