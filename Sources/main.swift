@@ -47,9 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         self.statusItem = item
 
+        let onboarding = !UserDefaults.standard.bool(forKey: "linkpulse.setupShown")
         let hostingController = NSHostingController(
             rootView: PopoverView(
                 engine: engine,
+                initialTab: onboarding ? .settings : .dashboard,
                 onQuitAndRestore: { [weak self] in
                     self?.quitAndRestore()
                 }
@@ -94,6 +96,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         center.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
         bindStatusItem()
         engine.start()
+        if onboarding {
+            UserDefaults.standard.set(true, forKey: "linkpulse.setupShown")
+            DispatchQueue.main.async { [weak self] in self?.openPanel() }
+        }
+    }
+
+    @MainActor
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openPanel()
+        return true
     }
 
     @MainActor @objc private func sleeping(_ note: Notification) { engine.setSleeping(true) }

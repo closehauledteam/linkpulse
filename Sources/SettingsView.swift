@@ -36,6 +36,82 @@ public struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    // Basic settings
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(l.basicHeader)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.secondary)
+
+                        Picker(l.t("Switching", "Перемикання"), selection: $engine.settings.routingPolicy) {
+                            Text(l.t("Prefer home Wi-Fi", "Домашній Wi-Fi")).tag(RoutingPolicy.preferHome)
+                            Text(l.t("Best quality", "Найкраща якість")).tag(RoutingPolicy.bestQuality)
+                            Text(l.t("Failover only", "Лише при збоях")).tag(RoutingPolicy.failoverOnly)
+                        }
+                        .controlSize(.small)
+
+                        homeNetwork(l)
+                        Divider()
+                        FailoverSettingsView(engine: engine, hotspot: engine.hotspot)
+                        Divider()
+
+                        // Speedtest interval
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(l.speedtestFreqLabel)
+                                .font(.system(size: 12, weight: .semibold))
+
+                            Picker("", selection: Binding(
+                                get: { engine.settings.speedtestIntervalSec },
+                                set: { engine.settings.speedtestIntervalSec = $0 }
+                            )) {
+                                ForEach(SpeedtestIntervalOption.allCases) { opt in
+                                    Text(l.speedtestIntervalTitle(opt)).tag(opt.rawValue)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        }
+
+                        // Test payload size
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(l.t("Download test size", "Розмір тесту завантаження"))
+                                .font(.system(size: 12, weight: .semibold))
+
+                            Picker("", selection: Binding(
+                                get: { engine.settings.speedtestSizeKB },
+                                set: { engine.settings.speedtestSizeKB = $0 }
+                            )) {
+                                Text(l.sizeKB(256)).tag(256)
+                                Text(l.sizeKB(512)).tag(512)
+                                Text(l.sizeKB(1024)).tag(1024)
+                                Text(l.sizeKB(2048)).tag(2048)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        }
+
+                        Text(l.t("Each test also sends up to 256 KiB of sample data. Daily limits include both directions.",
+                                 "Кожен тест також надсилає до 256 КіБ тестових даних. Денний ліміт охоплює обидва напрямки."))
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Picker(l.t("Menu bar", "Смуга меню"), selection: $engine.settings.menuMetric) {
+                            Text(l.t("Speed or ping", "Швидкість або пінг")).tag(MenuMetric.automatic)
+                            Text(l.chartScore).tag(MenuMetric.score)
+                            Text(l.chartPing).tag(MenuMetric.latency)
+                            Text(l.t("Speed + ping", "Швидкість і пінг")).tag(MenuMetric.combined)
+                            Text(l.t("Connection", "Підключення")).tag(MenuMetric.connection)
+                            Text(l.t("Dot only", "Лише крапка")).tag(MenuMetric.minimal)
+                        }.controlSize(.small)
+                        if engine.settings.menuMetric != .minimal && engine.settings.menuMetric != .connection {
+                            Toggle(l.t("Hide connection name", "Приховати назву підключення"), isOn: $engine.settings.compactMenuBar)
+                                .font(.system(size: 11.5))
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.primary.opacity(0.05))
+                    .cornerRadius(10)
+
                     // Language selector (instant live switch)
                     VStack(alignment: .leading, spacing: 6) {
                         Text(l.languageLabel)
@@ -66,116 +142,6 @@ public struct SettingsView: View {
                             presetButton(.max, title: l.presetTitle(.max), subtitle: l.presetMaxSub)
                         }
                     }
-
-                    // Basic settings
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(l.basicHeader)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.secondary)
-
-                        Picker(l.t("Switching", "Перемикання"), selection: $engine.settings.routingPolicy) {
-                            Text(l.t("Prefer home Wi-Fi", "Домашній Wi-Fi")).tag(RoutingPolicy.preferHome)
-                            Text(l.t("Best quality", "Найкраща якість")).tag(RoutingPolicy.bestQuality)
-                            Text(l.t("Failover only", "Лише при збоях")).tag(RoutingPolicy.failoverOnly)
-                        }
-                        .controlSize(.small)
-
-                        // Home Wi-Fi SSID
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(l.homeWiFiLabel)
-                                .font(.system(size: 12, weight: .semibold))
-
-                            HStack(spacing: 6) {
-                                TextField(l.homeWiFiPlaceholder, text: $homeSSIDInput)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 12))
-
-                                Button(l.saveButton) {
-                                    engine.settings.homeWiFiSSID = homeSSIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            }
-
-                            if let currentWiFiSSID = engine.channels.first(where: { $0.kind == .wifi })?.ssid,
-                               !currentWiFiSSID.isEmpty,
-                               currentWiFiSSID != engine.settings.homeWiFiSSID {
-                                Button(l.useCurrentWiFi(currentWiFiSSID)) {
-                                    homeSSIDInput = currentWiFiSSID
-                                    engine.settings.homeWiFiSSID = currentWiFiSSID
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            } else if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 14,
-                                      !engine.isWiFiLocationAuthorized,
-                                      engine.channels.first(where: { $0.kind == .wifi })?.ssid == nil {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(l.wifiLocationHint)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Button(l.allowWiFiLocationButton) {
-                                        engine.requestWiFiLocationAccess()
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                }
-                            }
-                        }
-
-                        Divider()
-
-                        // Speedtest interval
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(l.speedtestFreqLabel)
-                                .font(.system(size: 12, weight: .semibold))
-
-                            Picker("", selection: Binding(
-                                get: { engine.settings.speedtestIntervalSec },
-                                set: { engine.settings.speedtestIntervalSec = $0 }
-                            )) {
-                                ForEach(SpeedtestIntervalOption.allCases) { opt in
-                                    Text(l.speedtestIntervalTitle(opt)).tag(opt.rawValue)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                        }
-
-                        // Test payload size
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(l.payloadSizeLabel)
-                                .font(.system(size: 12, weight: .semibold))
-
-                            Picker("", selection: Binding(
-                                get: { engine.settings.speedtestSizeKB },
-                                set: { engine.settings.speedtestSizeKB = $0 }
-                            )) {
-                                Text(l.sizeKB(256)).tag(256)
-                                Text(l.sizeKB(512)).tag(512)
-                                Text(l.sizeKB(1024)).tag(1024)
-                                Text(l.sizeKB(2048)).tag(2048)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                        }
-
-                        Picker(l.t("Menu bar", "Смуга меню"), selection: $engine.settings.menuMetric) {
-                            Text(l.t("Speed or ping", "Швидкість або пінг")).tag(MenuMetric.automatic)
-                            Text(l.chartScore).tag(MenuMetric.score)
-                            Text(l.chartPing).tag(MenuMetric.latency)
-                            Text(l.t("Speed + ping", "Швидкість і пінг")).tag(MenuMetric.combined)
-                            Text(l.t("Connection", "Підключення")).tag(MenuMetric.connection)
-                            Text(l.t("Dot only", "Лише крапка")).tag(MenuMetric.minimal)
-                        }.controlSize(.small)
-                        if engine.settings.menuMetric != .minimal && engine.settings.menuMetric != .connection {
-                            Toggle(l.t("Hide connection name", "Приховати назву підключення"), isOn: $engine.settings.compactMenuBar)
-                                .font(.system(size: 11.5))
-                        }
-                    }
-                    .padding(10)
-                    .background(Color.primary.opacity(0.05))
-                    .cornerRadius(10)
 
                     if #available(macOS 13, *) {
                         LoginOption(l: l)
@@ -322,6 +288,9 @@ public struct SettingsView: View {
                                 .font(.system(size: 12, weight: .semibold))
                         }
 
+                        Text(l.t("Only needed to switch between separate connections such as Wi-Fi and USB. Instant Hotspot works without this permission.",
+                                 "Потрібно лише для перемикання окремих з’єднань, як-от Wi-Fi та USB. Instant Hotspot працює без цього дозволу."))
+                            .font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
                         Text(l.ruleExplanation)
                             .font(.system(size: 10.5))
                             .foregroundColor(.secondary)
@@ -352,12 +321,70 @@ public struct SettingsView: View {
         .padding(14)
     }
 
+    private func homeNetwork(_ l: L10n) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(l.t("Home Wi-Fi", "Домашній Wi-Fi"))
+                .font(.system(size: 12, weight: .semibold))
+
+            HStack(spacing: 6) {
+                TextField(l.homeWiFiPlaceholder, text: $homeSSIDInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+                    .accessibilityLabel(l.homeWiFiLabel)
+                    .onSubmit { saveHomeSSID() }
+
+                Button(l.saveButton) { saveHomeSSID() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(homeSSIDInput == engine.settings.homeWiFiSSID || homeSSIDInput.utf8.count > 32)
+            }
+            .onChange(of: engine.settings.homeWiFiSSID) { homeSSIDInput = $0 }
+
+            if homeSSIDInput.utf8.count > 32 {
+                Text(l.t("Wi-Fi names cannot exceed 32 bytes.", "Назва Wi-Fi не може перевищувати 32 байти."))
+                    .foregroundColor(.orange).font(.caption)
+            }
+
+            if !engine.canReturnHome {
+                Button(l.t("Use current Wi-Fi", "Вибрати поточний Wi-Fi")) {
+                    if let ssid = engine.hotspot.currentSSID() ?? engine.channels.first(where: { $0.kind == .wifi })?.ssid,
+                       !ssid.isEmpty {
+                        homeSSIDInput = ssid
+                        saveHomeSSID()
+                    } else if !engine.isWiFiLocationAuthorized {
+                        engine.requestWiFiLocationAccess()
+                    } else {
+                        engine.checkBackups()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if #available(macOS 14, *), !engine.isWiFiLocationAuthorized {
+                Text(l.t("Allow Location access so LinkPulse can read the Wi-Fi name. For USB only, you can mark the Wi-Fi interface with the home icon instead.",
+                         "Дозвольте геолокацію для читання назви Wi-Fi. Для USB можна позначити інтерфейс Wi-Fi значком будинку."))
+                    .font(.system(size: 11)).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(l.allowWiFiLocationButton) { engine.requestWiFiLocationAccess() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private func saveHomeSSID() {
+        // Spaces can be significant in a Wi-Fi name.
+        guard homeSSIDInput.utf8.count <= 32 else { return }
+        engine.settings.homeWiFiSSID = homeSSIDInput
+    }
+
     private func linkOptions(_ l: L10n) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(l.t("Connections", "Підключення")).font(.headline)
             ForEach(engine.channels) { ch in
                 let policy = Binding<LinkPolicy>(
-                    get: { engine.settings.links[ch.policyKey] ?? LinkPolicy() },
+                    get: { engine.linkPolicy(for: ch) },
                     set: { engine.settings.links[ch.policyKey] = $0 }
                 )
                 DisclosureGroup {

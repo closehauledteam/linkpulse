@@ -48,6 +48,8 @@ public struct L10n {
 
     public func speedtestIntervalTitle(_ option: SpeedtestIntervalOption) -> String {
         switch option {
+        case .fifteenSeconds: return secShort(15)
+        case .thirtySeconds: return secShort(30)
         case .oneMinute: return t("1 min", "1 хв")
         case .twoMinutes: return t("2 min", "2 хв")
         case .fiveMinutes: return t("5 min", "5 хв")
@@ -205,7 +207,7 @@ public struct L10n {
     public var ruleInstalled: String { t("System rule installed", "Системне правило встановлено") }
     public var ruleMissing: String { t("Permission not granted", "Дозвіл не надано") }
     public var ruleExplanation: String {
-        t("File /etc/sudoers.d/linkpulse allows changing only network service order without repeated password prompts.", "Файл /etc/sudoers.d/linkpulse дозволяє змінювати лише порядок мереж без постійного введення пароля.")
+        t("For USB only. This grants your account passwordless changes to network service order and the default route until the rule is removed.", "Для USB. Ваш обліковий запис зможе без пароля змінювати порядок мереж і основний маршрут до видалення правила.")
     }
     public var removeRuleButton: String { t("Remove system rule", "Видалити системне правило") }
     public var allowRuleButton: String { t("Allow auto-switching (one-time)", "Дозволити автоперемикання (1 раз)") }

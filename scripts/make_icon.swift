@@ -63,3 +63,19 @@ for (sz, name) in specs {
     try renderIcon(size: sz, outputPath: "\(iconsetDir)/\(name)")
 }
 print("Generated iconset at \(iconsetDir)")
+
+// ICNS uses 4-byte type + big-endian size (including header) for each PNG.
+// Building the container directly also works on headless command-line hosts.
+if CommandLine.arguments.count == 3 {
+    func chunk(_ code: String, _ body: Data) -> Data {
+        var length = UInt32(body.count + 8).bigEndian
+        return Data(code.utf8) + withUnsafeBytes(of: &length) { Data($0) } + body
+    }
+    let names = ["icp4", "ic11", "icp5", "ic12", "ic07", "ic13", "ic08", "ic14", "ic09", "ic10"]
+    var body = Data()
+    for (spec, code) in zip(specs, names) {
+        let path = URL(fileURLWithPath: iconsetDir).appendingPathComponent(spec.1)
+        body += chunk(code, try Data(contentsOf: path))
+    }
+    try chunk("icns", body).write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+}

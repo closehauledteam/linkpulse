@@ -1,3 +1,39 @@
+# LinkPulse 1.2.0 · Home Wi-Fi and iPhone
+
+This fork of [LinkPulse](https://github.com/KaKyHaC/linkpulse) adds active upload tests, independent download and upload limits, and optional wireless failover to a nearby iPhone. The Wi-Fi network can use any ISP.
+
+## Set up the Mac
+
+1. Run `./scripts/test.sh`, then `./scripts/build.sh` with the macOS command line tools. Copy `build/LinkPulse.app` to Applications. This local build is ad-hoc signed. Launch LinkPulse from Applications. It lives in the menu bar and opens Settings on first launch.
+2. Connect to the home Wi-Fi, allow Location access to identify its name, then click **Use current Wi-Fi**. Check the exact name before continuing. Choose **Auto** and **Prefer home Wi-Fi**.
+3. In **Switch on low speed**, set the lower and return limits in Mbps. Click **Apply** after editing. Set a lower limit to zero to ignore that direction.
+4. Choose one of the backup methods below. Use **Pause** to keep monitoring while suspending automatic switching. **Lock** also blocks manual switches.
+
+| Trigger | Initial values |
+|---|---|
+| Leave home | Below 10 Mbps down or 3 Mbps up in two distinct paired tests |
+| Return over USB | Healthy home link with at least 15 Mbps down and 5 Mbps up twice |
+| Return from a wireless hotspot | A successful home HTTPS check and one qualifying transfer pair during a recheck |
+| Schedule | Every 30 s, with a shorter confirmation interval after an initial low result |
+| Connection failure | Two bad health checks with independent handling of outages and severe packet loss |
+
+**USB** offers simultaneous monitoring. Turn on Personal Hotspot, plug in the iPhone, trust your Mac and turn off *Disable unless needed* for iPhone USB. This route uses the original LinkPulse account-wide administrator rule explained below. It is not installed during the build. With thresholds enabled and home selected, scheduled mobile tests are off by default. You can enable them and set a daily test budget for that link. Health probes verify that the backup can reach the internet.
+
+**Wireless** uses the iPhone picker under **iPhone via Instant Hotspot**. Use the same Apple Account, enable Wi-Fi and Bluetooth on both devices, and turn off Maximize Compatibility on iPhone. Select the phone on the Mac. No extra iOS app, administrator rule or saved hotspot password is needed. The home network must already be saved in macOS and protected with WPA2 or WPA3. The iPhone must support WPA3. The optional Apple Sharing interface is private and can change with macOS updates. If discovery is unavailable, use USB.
+
+One Wi-Fi radio cannot test home and phone simultaneously. By default the Mac tries the saved home network every five minutes during a wireless session it started. If the home check fails, the app attempts to reconnect to the selected iPhone. The phone must still be nearby and discoverable. Changing networks can interrupt calls, VPN or SSH. Trying another network manually cancels automatic return. Avoid automatic rechecks during critical sessions by choosing Pause.
+
+**Data use.** Every paired test downloads 512 KiB and sends up to 256 KiB of newly generated random data to Cloudflare by default. At 30-second intervals that is about 90 MiB per active hour per tested interface, plus protocol overhead and extra confirmations. Use the per-connection cap or a longer interval to reduce traffic. Manual tests override caps. A short transfer is an estimate, including server response time. Missing or invalid measurements never count as a successful recovery. Low Power Mode, disabled tests or exhausted budgets can delay decisions. IPv6-only networks are not supported.
+
+The tests cover simulated wireless switching and recovery, transfer accounting, routing decisions and callback handling. They do not prove compatibility with every combination of phone, carrier, VPN and macOS version. See [NOTICE.md](NOTICE.md) for attribution.
+
+---
+
+## Upstream features and screenshots
+
+The images below show the original 1.1.6 interface. In this fork the new transfer limits take precedence over the original relative-speed rule in **Prefer home Wi-Fi** when speed testing is enabled.
+
+
 <p align="center">
   <img src="Resources/LinkPulse.png" width="96" height="96" alt="LinkPulse Icon" />
 </p>
@@ -42,11 +78,11 @@
 
 A single Wi-Fi chip on a MacBook cannot test another Wi-Fi network without disconnecting you for 10–15 seconds. However, when you plug in a smartphone over USB alongside Wi-Fi (or two smartphones simultaneously), macOS creates **independent network interfaces** (`en0`, `en5`, `feth0`).
 
-LinkPulse checks each available IPv4 connection independently. It sends ICMP probes to the configured host and binds HTTPS checks to the selected interface using Network.framework or curl. It tries Cloudflare first and confirms failures through Google Public DNS. Automatic switching requires permission to change the macOS service order or the default IPv4 route.
+LinkPulse checks each available IPv4 connection independently. It sends ICMP probes to the configured host and binds HTTPS checks to the selected interface using Network.framework or curl. It tries Cloudflare first and confirms failures through Google Public DNS. Switching between physical adapters requires permission to change the macOS service order or the default IPv4 route.
 
 Changing networks can change your public IP. Calls, SSH sessions and VPNs may reconnect. Detection time depends on the polling interval, timeouts and the availability of a working backup. IPv6-only networks are outside the current scope.
 
-## Choosing a policy
+## Original policies with transfer limits disabled
 
 | Policy | Behaviour |
 |---|---|
@@ -67,7 +103,7 @@ Settings also offer six menu bar layouts and an optional login item on macOS 13 
 
 Health checks average recent packet loss over up to ten prior measurements within 45 seconds. Complete loss is evaluated immediately. When HTTPS works without ping replies, the dashboard marks ICMP unavailable and uses HTTPS timing. Backup checks slow down up to fourfold while the primary is healthy.
 
-Use Settings → Connections to adjust emergency priority, automatic selection, scheduled downloads and the per-connection daily download budget. Manual mode suppresses all scheduled speed tests, including startup and reconnection. Explicit manual tests override the budget. Counters record measured download payload in MiB, excluding TLS, DNS, health checks and application traffic. They reset at local midnight on the next cycle.
+Use Settings → Connections to adjust emergency priority, automatic selection, scheduled downloads and the per-connection daily transfer budget. Manual mode suppresses all scheduled speed tests, including startup and reconnection. Explicit manual tests override the budget. Counters record measured download and upload payloads in MiB, excluding TLS, DNS, health checks and application traffic. They reset at local midnight on the next cycle.
 
 Low Power Mode reduces the ping count and permits one initial automatic speed test on the active connection, then pauses scheduled tests. Automatic tests still respect the connection settings, daily budget and traffic deferrals. Inbound traffic of at least 10 Mbps can defer scheduled downloads. Speed history contains actual measurements, while relative timestamps on the Speed tab show how long ago the last test ran and when the next one is due.
 
@@ -82,26 +118,6 @@ Click the score for details. **Measured** uses a current speed result. **Estimat
 Settings → Diagnostics controls local chart history and optional **Route diagnostics (Hop trace)**. When enabled, a route button in the header opens a manual, one-shot 10-round hop-by-hop check bound to any interface (`/sbin/ping -b`). It filters intermediate ICMP rate-limits, identifies whether packet loss or latency spikes start at your **Router**, **ISP**, **Transit**, or **Target**, and lets you copy a plain-text report — with zero background or battery overhead when closed or idle. LinkPulse keeps up to 24 hours of measurements in SQLite in Application Support/LinkPulse, using hashed connection identifiers. Clearing history also removes the current graph samples. Wi-Fi history is grouped by SSID when available. When macOS hides the SSID, history is scoped to the current session and resets on a confirmed disconnect or restart. Routine Wi-Fi notifications and sleep do not reset it. macOS may not distinguish two hidden networks with identical connection details if no disconnect is reported. Archived values never participate in routing decisions.
 
 Local diagnostics rotate across three files of 1 MB each. After an unexpected exit, LinkPulse offers a report on the next launch. It includes recent events and, when available, a summary of the matching macOS crash report. Review and edit the report before opening a draft to d.v.barannik@gmail.com, or export it as text. LinkPulse never sends a report automatically.
-
-## Installation
-
-### Option 1: Download Prebuilt App (Intel & Apple Silicon)
-1. Download `LinkPulse-Universal.zip` from the [Releases](../../releases) page.
-2. Unzip and move `LinkPulse.app` into `/Applications`.
-3. Launch `LinkPulse.app` (if macOS Gatekeeper asks on an ad-hoc signed app, right-click → **Open**, or run `xattr -cr /Applications/LinkPulse.app`).
-
-### Option 2: Build from Source
-Requires Xcode Command Line Tools (or Xcode) on macOS:
-
-```bash
-git clone https://github.com/KaKyHaC/linkpulse.git
-cd linkpulse
-./scripts/build.sh --install
-```
-
-This compiles a **Universal Binary (`x86_64` + `arm64`, macOS 12.0+)**, generates the app icon, signs the bundle ad-hoc, packages `build/LinkPulse-Universal.zip`, and installs `/Applications/LinkPulse.app`.
-
----
 
 ## Connecting Smartphones over USB (Intel & Apple Silicon)
 

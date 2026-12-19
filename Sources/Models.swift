@@ -158,6 +158,9 @@ public struct NetworkChannel: Identifiable, Equatable {
     public var speedHistory: [ChartPoint] = []
 
     // A return to the same SSID must not accept a download from an older connection.
+    public var uploadMbps: Double? = nil
+    public var lastUploadTestAt: Date? = nil
+    var transferEvidence = SpeedEvidence()
     var connectionID = UUID()
     func matches(_ item: DiscoveredInterface) -> Bool {
         kind == item.kind && interfaceName == item.interfaceName && ipAddress == item.ipAddress &&
@@ -227,6 +230,8 @@ public enum FailoverMode: String, Codable, CaseIterable, Identifiable {
 }
 
 public enum SpeedtestIntervalOption: Int, Codable, CaseIterable, Identifiable {
+    case fifteenSeconds = 15
+    case thirtySeconds = 30
     case oneMinute = 60
     case twoMinutes = 120
     case fiveMinutes = 300
@@ -236,6 +241,8 @@ public enum SpeedtestIntervalOption: Int, Codable, CaseIterable, Identifiable {
 
     public var title: String {
         switch self {
+        case .fifteenSeconds: return "15 s"
+        case .thirtySeconds: return "30 s"
         case .oneMinute: return "1 min"
         case .twoMinutes: return "2 min"
         case .fiveMinutes: return "5 min"
@@ -296,6 +303,8 @@ public struct LinkPolicy: Codable, Equatable {
 }
 
 public struct AppSettings: Codable, Equatable {
+    var limits = SpeedLimits()
+    var wireless = WirelessSettings()
     public var saveHistory = true
     public var enableRouteDiagnostics = false
     public var menuMetric: MenuMetric = .automatic
@@ -319,7 +328,7 @@ public struct AppSettings: Codable, Equatable {
     public static let `default` = AppSettings(
         language: .en,
         homeWiFiSSID: "",
-        speedtestIntervalSec: 120,
+        speedtestIntervalSec: 30,
         speedtestSizeKB: 512,
         pingIntervalSec: 5,
         pingPacketCount: 4,
@@ -368,6 +377,10 @@ public struct AppSettings: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings.default
+        limits = try c.decodeIfPresent(SpeedLimits.self, forKey: .limits) ?? SpeedLimits()
+        limits.normalize()
+        wireless = try c.decodeIfPresent(WirelessSettings.self, forKey: .wireless) ?? WirelessSettings()
+        wireless.retryMinutes = min(60, max(1, wireless.retryMinutes))
         saveHistory = try c.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? true
         enableRouteDiagnostics = try c.decodeIfPresent(Bool.self, forKey: .enableRouteDiagnostics) ?? false
         menuMetric = try c.decodeIfPresent(MenuMetric.self, forKey: .menuMetric) ?? .automatic

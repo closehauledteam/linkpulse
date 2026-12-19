@@ -9,28 +9,7 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 SDK_PATH="$(xcrun --show-sdk-path)"
 
-SOURCES=(
-  "$ROOT_DIR/Sources/Models.swift"
-  "$ROOT_DIR/Sources/Telemetry.swift"
-  "$ROOT_DIR/Sources/Diagnostics.swift"
-  "$ROOT_DIR/Sources/Localization.swift"
-  "$ROOT_DIR/Sources/HealthColor.swift"
-  "$ROOT_DIR/Sources/ShellRunner.swift"
-  "$ROOT_DIR/Sources/NetworkDiscovery.swift"
-  "$ROOT_DIR/Sources/InterfaceProber.swift"
-  "$ROOT_DIR/Sources/RouteTracer.swift"
-  "$ROOT_DIR/Sources/RouteSwitcher.swift"
-  "$ROOT_DIR/Sources/NotificationManager.swift"
-  "$ROOT_DIR/Sources/FailoverEngine.swift"
-  "$ROOT_DIR/Sources/SparklineView.swift"
-  "$ROOT_DIR/Sources/ChannelPlot.swift"
-  "$ROOT_DIR/Sources/DiagnosticViews.swift"
-  "$ROOT_DIR/Sources/RouteTraceView.swift"
-  "$ROOT_DIR/Sources/SetupGuideView.swift"
-  "$ROOT_DIR/Sources/SettingsView.swift"
-  "$ROOT_DIR/Sources/PopoverView.swift"
-  "$ROOT_DIR/Sources/main.swift"
-)
+SOURCES=("$ROOT_DIR"/Sources/*.swift)
 
 FRAMEWORKS=(
   -framework AppKit
@@ -48,7 +27,7 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 echo "==> Compiling arm64 (Apple Silicon M1+)..."
 swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
-  -O \
+  -O -whole-module-optimization -num-threads 4 \
   -target arm64-apple-macosx12.0 \
   -sdk "$SDK_PATH" \
   "${FRAMEWORKS[@]}" \
@@ -57,7 +36,7 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
 
 echo "==> Compiling x86_64 (Intel i7)..."
 swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
-  -O \
+  -O -whole-module-optimization -num-threads 4 \
   -target x86_64-apple-macosx12.0 \
   -sdk "$SDK_PATH" \
   "${FRAMEWORKS[@]}" \
@@ -73,22 +52,23 @@ chmod +x "$MACOS_DIR/LinkPulse"
 
 echo "==> Generating AppIcon.icns..."
 ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
-swift -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" "$ROOT_DIR/scripts/make_icon.swift" "$ICONSET_DIR"
-iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
+swift -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" "$ROOT_DIR/scripts/make_icon.swift" "$ICONSET_DIR" "$RESOURCES_DIR/AppIcon.icns"
 
+cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE.md" "$RESOURCES_DIR/"
 cp "$ROOT_DIR/scripts/setup-android-usb.sh" "$RESOURCES_DIR/"
 echo "==> Copying Info.plist..."
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 
 echo "==> Signing LinkPulse.app (ad-hoc)..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --force --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict --all-architectures "$APP_BUNDLE"
 
 echo "==> Creating LinkPulse-Universal.zip (for AirDrop / Intel MacBook)..."
 (cd "$BUILD_DIR" && ditto -c -k --sequesterRsrc --keepParent "LinkPulse.app" "LinkPulse-Universal.zip")
 
 if [[ "${1:-}" == "--install" ]]; then
   echo "==> Installing to /Applications/LinkPulse.app..."
-  rm -rf "/Applications/LinkPulse.app"
+  [[ ! -e "/Applications/LinkPulse.app" ]] || { echo "An existing installation was found. Quit and move it aside first."; exit 1; }
   cp -R "$APP_BUNDLE" "/Applications/LinkPulse.app"
   echo "Installed: /Applications/LinkPulse.app"
 fi

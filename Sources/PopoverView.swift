@@ -19,7 +19,7 @@ enum ChartMetric: String, CaseIterable, Identifiable {
         switch self {
         case .score: return l.chartScore
         case .ping: return l.chartPing
-        case .speed: return l.chartSpeed
+        case .speed: return "↓ " + l.chartSpeed
         case .loss: return l.metricLoss
         case .jitter: return l.t("Jitter", "Джитер")
         }
@@ -116,7 +116,7 @@ public struct PopoverView: View {
                 IncidentBanner(engine: engine, confirmed: confirmed, l: l)
             }
 
-            if !engine.isAuthorized {
+            if !engine.isAuthorized && backupChannels.contains(where: { $0.isSwitchable }) {
                 authorizationBanner(l)
             }
 
@@ -127,6 +127,7 @@ public struct PopoverView: View {
                     Text(err)
                         .font(.system(size: 11))
                         .lineLimit(2)
+                        .help(err)
                     Spacer()
                 }
                 .padding(8)
@@ -168,7 +169,15 @@ public struct PopoverView: View {
             if engine.mode == .locked {
                 return (l.t("Locked", "Зафіксовано") + (engine.lockUntil.map { " · " + Self.timeFormatter.string(from: $0) } ?? ""), .blue)
             }
-            if engine.mode != .auto || !engine.isAuthorized { return (l.t("Monitoring only", "Лише моніторинг"), .secondary) }
+            if engine.mode != .auto { return (l.t("Monitoring only", "Лише моніторинг"), .secondary) }
+            if engine.settings.wireless.enabled && (!engine.isAuthorized || ready == 0) {
+                if engine.canReturnHome { return (l.t("Using iPhone", "Через iPhone"), .blue) }
+                if engine.settings.wireless.deviceID.isEmpty || engine.settings.homeWiFiSSID.isEmpty {
+                    return (l.t("Set up Instant Hotspot", "Налаштуйте Instant Hotspot"), .orange)
+                }
+                return (l.t("Instant Hotspot", "Instant Hotspot"), .blue)
+            }
+            if !engine.isAuthorized { return (l.t("Monitoring only", "Лише моніторинг"), .secondary) }
             guard let active = engine.activeChannel else { return (l.t("No active route", "Немає маршруту"), .orange) }
             if active.status == .offline && !engine.channels.contains(where: { $0.httpOK }) {
                 return (l.t("Offline", "Немає з’єднання"), .red)
@@ -300,9 +309,10 @@ public struct PopoverView: View {
                 .foregroundColor(.accentColor)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(l.authTitle)
+                Text(l.t("USB and Ethernet switching", "Перемикання USB та Ethernet"))
                     .font(.system(size: 11.5, weight: .semibold))
-                Text(l.authSubtitle)
+                Text(l.t("Grant permission to change network priority. Instant Hotspot does not require it.",
+                         "Дозвольте змінювати пріоритет мереж. Для Instant Hotspot цей дозвіл не потрібен."))
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
             }
@@ -412,12 +422,19 @@ public struct PopoverView: View {
             }
             .frame(height: 4.5)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 5) {
                 metricBox(
-                    title: l.metricSpeed,
+                    title: l.t("Download", "Вхідна"),
                     value: formatSpeed(ch.speedMbps, unit: l.unitMbps),
-                    icon: "speedometer"
+                    icon: "arrow.down"
                 )
+                .help(ch.lastSpeedTestAt?.formatted() ?? l.t("No download result", "Немає даних про вхідну швидкість"))
+                metricBox(
+                    title: l.t("Upload", "Вихідна"),
+                    value: formatSpeed(ch.uploadMbps, unit: l.unitMbps),
+                    icon: "arrow.up"
+                )
+                .help(ch.lastUploadTestAt?.formatted() ?? l.t("No upload result", "Немає даних про вихідну швидкість"))
                 metricBox(
                     title: l.metricPing,
                     value: ch.avgPingMs.map { "\(Metric.rounded($0)) \(l.unitMs)" } ?? "—",
@@ -451,13 +468,17 @@ public struct PopoverView: View {
                 Text(title)
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
             Text(value)
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
+        .accessibilityElement(children: .combine)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .padding(.vertical, 6)
         .background(Color.primary.opacity(0.05))
         .cornerRadius(8)
@@ -468,7 +489,7 @@ public struct PopoverView: View {
     private func backupChannelsSection(_ l: L10n) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(l.backupChannelsHeader(backupChannels.count))
+                Text(engine.settings.wireless.enabled ? l.t("Backups", "Резерв") : l.backupChannelsHeader(backupChannels.count))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.secondary)
 
@@ -491,14 +512,45 @@ public struct PopoverView: View {
                 }
             }
 
-            if backupChannels.isEmpty {
+            ForEach(backupChannels) { ch in
+                backupChannelRow(ch, l: l)
+            }
+            if engine.settings.wireless.enabled || engine.canReturnHome {
+                wirelessRow(l)
+            } else if backupChannels.isEmpty {
                 noBackupHint(l)
-            } else {
-                ForEach(backupChannels) { ch in
-                    backupChannelRow(ch, l: l)
-                }
             }
         }
+    }
+
+    private func wirelessRow(_ l: L10n) -> some View {
+        let name = engine.settings.wireless.deviceName
+        return HStack(spacing: 8) {
+            Image(systemName: "iphone")
+                .font(.system(size: 16)).foregroundColor(.accentColor)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name.isEmpty ? "Instant Hotspot" : name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Text(engine.wirelessStatus.isEmpty
+                    ? l.t("Choose your iPhone in Settings", "Виберіть iPhone в налаштуваннях")
+                    : engine.wirelessStatus)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            if engine.canReturnHome {
+                Button(l.t("Try home Wi-Fi", "Перевірити Wi-Fi")) { engine.returnHomeNow() }
+                    .disabled(engine.mode == .locked || engine.isSwitching)
+            } else {
+                Button(l.settingsTitle) { tab = .settings }
+            }
+        }
+        .controlSize(.small)
+        .padding(9)
+        .background(Color.accentColor.opacity(0.09))
+        .cornerRadius(9)
     }
 
     private func backupChannelRow(_ ch: NetworkChannel, l: L10n) -> some View {
@@ -532,7 +584,11 @@ public struct PopoverView: View {
                         }
                     }
 
-                    Text("\(formatSpeed(ch.speedMbps, unit: l.unitMbps))  •  \(ch.avgPingMs.map { "\(Metric.rounded($0)) \(l.unitMs)" } ?? "—")  •  \(ch.icmpUnavailable ? "ICMP —" : l.lossSummary(Metric.rounded(ch.packetLossPct)))")
+                    Text("↓ " + formatSpeed(ch.speedMbps, unit: l.unitMbps) + "   ↑ " + formatSpeed(ch.uploadMbps, unit: l.unitMbps))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text("\(ch.avgPingMs.map { "\(Metric.rounded($0)) \(l.unitMs)" } ?? "—")  •  \(ch.icmpUnavailable ? "ICMP —" : l.lossSummary(Metric.rounded(ch.packetLossPct)))")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                 }
@@ -606,19 +662,21 @@ public struct PopoverView: View {
 
     private func noBackupHint(_ l: L10n) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "cable.connector")
+            Image(systemName: "iphone")
                 .font(.system(size: 15))
                 .foregroundColor(.blue)
             VStack(alignment: .leading, spacing: 2) {
-                Text(l.noBackupTitle)
+                Text(l.t("Add a backup connection", "Додати резервне з’єднання"))
                     .font(.system(size: 11.5, weight: .semibold))
-                Text(l.noBackupSubtitle)
+                Text(l.t("Choose an iPhone for Instant Hotspot or connect it via USB.",
+                         "Виберіть iPhone для Instant Hotspot або під’єднайте його через USB."))
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            Button(l.guideButton) {
-                tab = .guide
+            Button(l.settingsTitle) {
+                tab = .settings
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)

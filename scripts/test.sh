@@ -21,6 +21,8 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   -framework UserNotifications \
   -framework Combine \
   "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/TransferPolicy.swift" \
+  "$ROOT_DIR/Sources/InstantHotspot.swift" \
   "$ROOT_DIR/Sources/SparklineView.swift" \
   "$ROOT_DIR/Sources/Telemetry.swift" \
   "$ROOT_DIR/Sources/Diagnostics.swift" \
@@ -33,7 +35,7 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   "$ROOT_DIR/Sources/RouteSwitcher.swift" \
   "$ROOT_DIR/Sources/NotificationManager.swift" \
   "$ROOT_DIR/Sources/FailoverEngine.swift" \
-  "$ROOT_DIR/Tests/FailoverEngineTests.swift" \
+  "$ROOT_DIR"/Tests/*.swift \
   -o "$BIN_OUT"
 
 echo "==> Running unit tests..."

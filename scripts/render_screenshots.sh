@@ -21,6 +21,8 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   -framework UserNotifications \
   -framework Combine \
   "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/TransferPolicy.swift" \
+  "$ROOT_DIR/Sources/InstantHotspot.swift" \
   "$ROOT_DIR/Sources/Telemetry.swift" \
   "$ROOT_DIR/Sources/Diagnostics.swift" \
   "$ROOT_DIR/Sources/Localization.swift" \
@@ -37,7 +39,7 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   "$ROOT_DIR/Sources/DiagnosticViews.swift" \
   "$ROOT_DIR/Sources/RouteTraceView.swift" \
   "$ROOT_DIR/Sources/SetupGuideView.swift" \
-  "$ROOT_DIR/Sources/SettingsView.swift" \
+  "$ROOT_DIR/Sources/SettingsView.swift" "$ROOT_DIR/Sources/FailoverSettingsView.swift" \
   "$ROOT_DIR/Sources/PopoverView.swift" \
   "$ROOT_DIR/scripts/render_screenshots.swift" \
   -o "$BIN_OUT"

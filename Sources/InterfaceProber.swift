@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Darwin
 
 public struct PingStats: Equatable {
     public let transmitted: Int
@@ -23,6 +24,9 @@ public struct SpeedProbeResult: Equatable {
     public let speedMbps: Double?
     public let bytesDownloaded: Double
     var failure: SpeedFailure? = nil
+    public var uploadMbps: Double? = nil
+    public var bytesUploaded: Double = 0
+    var uploadFailure: SpeedFailure? = nil
 }
 
 protocol ChannelProbing: Sendable {
@@ -74,7 +78,7 @@ public actor InterfaceProber: ChannelProbing {
         } else {
             // Some USB bridges are not advertised by NWPathMonitor.
             let result = await ShellRunner.run(executable: "/usr/bin/curl", arguments: [
-                "-q", "--interface", interface, "-4", "-s", "-o", "/dev/null", "--max-time", "2",
+                "-q", "--noproxy", "*", "--interface", "if!\(interface)", "-4", "-s", "-o", "/dev/null", "--max-time", "2",
                 "-w", "%{http_code} %{time_starttransfer}", "https://1.1.1.1/cdn-cgi/trace"
             ], timeout: 3)
             let trace = Self.parseCurlTrace(result.stdout)
@@ -82,44 +86,104 @@ public actor InterfaceProber: ChannelProbing {
         }
         guard !Task.isCancelled else { return (false, nil) }
         let fallback = await ShellRunner.run(executable: "/usr/bin/curl", arguments: [
-            "-q", "--interface", interface, "-4", "-s", "-o", "/dev/null",
+            "-q", "--noproxy", "*", "--interface", "if!\(interface)", "-4", "-s", "-o", "/dev/null",
             "--resolve", "dns.google:443:8.8.8.8", "--max-time", "2",
             "-w", "%{http_code} %{time_starttransfer}", "https://dns.google/resolve?name=example.com&type=A"
         ], timeout: 3)
         return Self.parseCurlTrace(fallback.stdout)
     }
 
+    nonisolated public static func uploadSizeKB(_ sizeKB: Int) -> Int {
+        min(256, max(64, sizeKB))
+    }
+
     public func probeSpeed(interface: String, sizeKB: Int = 512) async -> SpeedProbeResult {
+        let invalid = SpeedProbeResult(interfaceName: interface, speedMbps: nil,
+                                       bytesDownloaded: 0, failure: .invalid, uploadFailure: .invalid)
+        guard let ip = NetworkDiscovery.activeIPv4Addresses()[interface], !Task.isCancelled else { return invalid }
         let resolvedIP = await resolveSpeedHostViaDoH(interface: interface)
-        let safeKB = max(64, min(4096, sizeKB))
-        let bytes = safeKB * 1024
-        let curlMaxTime = safeKB >= 1024 ? 12 : 8
+        let downloadBytes = max(64, min(4096, sizeKB)) * 1024
+        let uploadBytes = Self.uploadSizeKB(sizeKB) * 1024
 
-        let res = await ShellRunner.run(
-            executable: "/usr/bin/curl",
-            arguments: [
-                "-q", "--interface", interface,
-                "-4",
-                "-s",
-                "-o", "/dev/null",
-                "--max-time", "\(curlMaxTime)",
+        // Never let one direction compete with the other, or report a measurement
+        // for the original network if Wi-Fi changed during this pair of probes.
+        func transfer(_ bytes: Int, uploadFile: URL? = nil) async -> (bytes: Double, speedMbps: Double?, failure: SpeedFailure?) {
+            guard !Task.isCancelled, NetworkDiscovery.activeIPv4Addresses()[interface] == ip else {
+                return (0, nil, .invalid)
+            }
+            let seconds = bytes >= 1_048_576 ? 12 : 8
+            let counter = uploadFile == nil ? "%{size_download}" : "%{size_upload}"
+            var args = [
+                "-q", "--noproxy", "*", "--interface", "if!\(interface)", "-4", "-s", "-o", "/dev/null",
+                "--max-time", String(seconds), "--max-filesize", String(bytes),
                 "--resolve", "speed.cloudflare.com:443:\(resolvedIP)",
-                "-w", "%{http_code} %{size_download} %{speed_download} %{time_total}",
-                "https://speed.cloudflare.com/__down?bytes=\(bytes)"
-            ],
-            timeout: Double(curlMaxTime) + 1.5
-        )
+                "-w", "%{http_code} \(counter) %{time_pretransfer} %{time_total} %{local_ip}"
+            ]
+            if let file = uploadFile {
+                args += ["-H", "Content-Type: application/octet-stream", "-H", "Expect:",
+                         "--data-binary", "@\(file.path)", "https://speed.cloudflare.com/__up"]
+            } else {
+                args += ["https://speed.cloudflare.com/__down?bytes=\(bytes)"]
+            }
+            let result = await ShellRunner.run(executable: "/usr/bin/curl", arguments: args,
+                                               timeout: Double(seconds) + 1.5)
+            return Self.parseTransfer(result, expectedBytes: bytes, expectedIP: ip)
+        }
 
-        // Count partial downloads against the budget even if the measurement failed.
-        let parsed = Self.parseCurlSpeed(res.stdout)
-        let code = res.stdout.split(whereSeparator: { $0.isWhitespace }).first.flatMap { Int($0) } ?? 0
-        let failure: SpeedFailure?
-        if res.timedOut || res.exitCode == 28 { failure = .timeout }
-        else if res.exitCode != 0 { failure = .transport(res.exitCode) }
-        else if (300...599).contains(code) { failure = .http(code) }
-        else { failure = parsed.speedMbps == nil ? .invalid : nil }
-        return SpeedProbeResult(interfaceName: interface, speedMbps: failure == nil ? parsed.speedMbps : nil,
-                                bytesDownloaded: parsed.bytes, failure: failure)
+        let down = await transfer(downloadBytes)
+        var result = SpeedProbeResult(interfaceName: interface, speedMbps: down.speedMbps,
+                                      bytesDownloaded: down.bytes, failure: down.failure, uploadFailure: .invalid)
+        guard !Task.isCancelled else { return result }
+        do {
+            let file = try Self.makeUploadPayload(sizeKB: sizeKB)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let up = await transfer(uploadBytes, uploadFile: file)
+            result.uploadMbps = up.speedMbps
+            result.uploadFailure = up.failure
+            result.bytesUploaded = up.bytes
+        } catch {
+            // A local file error is not evidence that the upstream is slow.
+            result.uploadFailure = .invalid
+        }
+        guard NetworkDiscovery.activeIPv4Addresses()[interface] == ip else {
+            return SpeedProbeResult(interfaceName: interface, speedMbps: nil, bytesDownloaded: down.bytes,
+                                    failure: .invalid, bytesUploaded: result.bytesUploaded, uploadFailure: .invalid)
+        }
+        return result
+    }
+
+    // This is the only file ever supplied to curl. No user data is read.
+    nonisolated static func makeUploadPayload(sizeKB: Int) throws -> URL {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("LinkPulse-\(UUID().uuidString).bin")
+        var payload = Data(count: uploadSizeKB(sizeKB) * 1024)
+        payload.withUnsafeMutableBytes { raw in
+            if let pointer = raw.baseAddress { arc4random_buf(pointer, raw.count) }
+        }
+        try payload.write(to: file, options: .withoutOverwriting)
+        return file
+    }
+
+    // Measure through the server's acknowledgement, excluding TLS setup. For an
+    // upload, socket write completion alone could just measure the OS send buffer.
+    nonisolated static func parseTransfer(_ command: CommandResult, expectedBytes: Int, expectedIP: String)
+        -> (bytes: Double, speedMbps: Double?, failure: SpeedFailure?) {
+        let parts = command.stdout.split(whereSeparator: { $0.isWhitespace })
+        let timeout = command.timedOut || command.exitCode == 28
+        let reported = parts.count >= 2 ? Metric.valid(Double(parts[1]), max: 100_000_000) : nil
+        // Account for partial transfers, conservatively reserving the payload
+        // if the watchdog had to kill curl before it printed its counters.
+        let bytes = reported ?? (timeout ? Double(expectedBytes) : 0)
+        if timeout { return (bytes, nil, .timeout) }
+        if command.exitCode != 0 { return (bytes, nil, .transport(command.exitCode)) }
+        guard let code = parts.first.flatMap({ Int($0) }) else { return (bytes, nil, .invalid) }
+        guard (200...299).contains(code) else { return (bytes, nil, .http(code)) }
+        guard parts.count == 5, parts[4] == expectedIP, bytes > 0, bytes == Double(expectedBytes),
+              let start = Metric.valid(Double(parts[2].replacingOccurrences(of: ",", with: "."))),
+              let end = Metric.valid(Double(parts[3].replacingOccurrences(of: ",", with: "."))),
+              end > start, let rate = Metric.valid(bytes * 8 / (end - start) / 1_000_000), rate > 0 else {
+            return (bytes, nil, .invalid)
+        }
+        return (bytes, rate, nil)
     }
 
     nonisolated private static func sanitizedPingHost(_ raw: String) -> String {
@@ -138,7 +202,7 @@ public actor InterfaceProber: ChannelProbing {
         let res = await ShellRunner.run(
             executable: "/usr/bin/curl",
             arguments: [
-                "-q", "--interface", interface,
+                "-q", "--noproxy", "*", "--interface", "if!\(interface)",
                 "-4",
                 "-s",
                 "--max-time", "3",
@@ -153,7 +217,7 @@ public actor InterfaceProber: ChannelProbing {
            let answers = json["Answer"] as? [[String: Any]] {
             for ans in answers {
                 if let type = ans["type"] as? Int, type == 1,
-                   let ip = ans["data"] as? String, !ip.isEmpty {
+                   let ip = ans["data"] as? String, IPv4Address(ip) != nil {
                     cachedCloudflareSpeedIP[interface] = (ip, Date().addingTimeInterval(600))
                     return ip
                 }

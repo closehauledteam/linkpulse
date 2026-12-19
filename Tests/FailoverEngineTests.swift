@@ -57,6 +57,14 @@ func makeChannel(
 }
 
 func runAllTests() async {
+    // Pin original regression scenarios to the legacy relative-speed policy.
+    var originalSettings = AppSettings.default
+    originalSettings.limits.enabled = false
+    testTransferPolicy()
+    testUploadProbes()
+    await runHotspotAdapterTests()
+    await testWirelessFlow()
+
 
 // 1. Test parseNetworkServiceOrder
 let serviceOutput = """
@@ -136,7 +144,7 @@ let em1 = FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(
     homeHealthyStreak: 0,
     lastSwitchAt: nil,
     now: Date(),
-    settings: .default
+    settings: originalSettings
 ))
 expect(em1.targetInterface == nil && em1.nextEmergencyBadStreak == 1, "emergency waits for 2nd bad cycle before switching")
 
@@ -149,7 +157,7 @@ let em2 = FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(
     homeHealthyStreak: 0,
     lastSwitchAt: nil,
     now: Date(),
-    settings: .default
+    settings: originalSettings
 ))
 expect(em2.targetInterface == "en5", "emergency switches to iPhone USB on 2nd bad cycle")
 
@@ -163,7 +171,7 @@ let lockedOut = FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(
     homeHealthyStreak: 0,
     lastSwitchAt: nil,
     now: Date(),
-    settings: .default
+    settings: originalSettings
 ))
 expect(lockedOut.targetInterface == nil, "locked mode suppresses auto failover")
 
@@ -179,7 +187,7 @@ let cooldownBlocked = FailoverEngine.evaluateFailoverDecision(FailoverDecisionIn
     homeHealthyStreak: 0,
     lastSwitchAt: now.addingTimeInterval(-15),
     now: now,
-    settings: .default
+    settings: originalSettings
 ))
 expect(cooldownBlocked.targetInterface == nil, "anti-flap cooldown blocks switch within 45s")
 
@@ -192,7 +200,7 @@ let upgradeAllowed = FailoverEngine.evaluateFailoverDecision(FailoverDecisionInp
     homeHealthyStreak: 0,
     lastSwitchAt: now.addingTimeInterval(-60),
     now: now,
-    settings: .default
+    settings: originalSettings
 ))
 expect(upgradeAllowed.targetInterface == "en5", "smart upgrade triggers on 4th better cycle after cooldown")
 
@@ -209,7 +217,7 @@ let fb = FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(
     homeHealthyStreak: 2,
     lastSwitchAt: now.addingTimeInterval(-10),
     now: now,
-    settings: .default
+    settings: originalSettings
 ))
 expect(fb.targetInterface == "en0" && fb.isHomeFailback, "home Wi-Fi failback triggers on 3rd healthy cycle")
 
@@ -223,7 +231,7 @@ let emCooldownBlocked = FailoverEngine.evaluateFailoverDecision(FailoverDecision
     homeHealthyStreak: 0,
     lastSwitchAt: now.addingTimeInterval(-8),
     now: now,
-    settings: .default
+    settings: originalSettings
 ))
 expect(emCooldownBlocked.targetInterface == nil, "emergency cooldown blocks switch within 15s")
 
@@ -238,7 +246,7 @@ let noEqualBadSwitch = FailoverEngine.evaluateFailoverDecision(FailoverDecisionI
     homeHealthyStreak: 0,
     lastSwitchAt: now.addingTimeInterval(-30),
     now: now,
-    settings: .default
+    settings: originalSettings
 ))
 expect(noEqualBadSwitch.targetInterface == nil, "refuses to emergency-switch to equally broken backup")
 
@@ -299,7 +307,7 @@ let staleDecision = FailoverEngine.evaluateFailoverDecision(
         homeHealthyStreak: 2,
         lastSwitchAt: staleNow.addingTimeInterval(-120),
         now: staleNow,
-        settings: .default
+        settings: originalSettings
     )
 )
 expect(staleDecision.targetInterface == nil, "stale backup/home metrics do not trigger switch")
@@ -317,7 +325,7 @@ let freshDecision = FailoverEngine.evaluateFailoverDecision(
         homeHealthyStreak: 2,
         lastSwitchAt: staleNow.addingTimeInterval(-120),
         now: staleNow,
-        settings: .default
+        settings: originalSettings
     )
 )
 expect(freshDecision.targetInterface == "en0" && freshDecision.isHomeFailback, "fresh home probe advances streak and triggers failback")
@@ -383,7 +391,7 @@ expect(FailoverEngine.windowLoss(raw: 25, history: [clean], now: now.addingTimeI
 let slowHome = makeChannel(iface: "en0", service: "Wi-Fi", kind: .wifi, isActive: true, isHome: true, score: 45, speed: 1)
 func decide(_ active: NetworkChannel, _ backup: NetworkChannel, _ policy: RoutingPolicy = .preferHome,
             fresh: Bool = true, automatic: Bool = true) -> String? {
-    var settings = AppSettings.default
+    var settings = originalSettings
     settings.routingPolicy = policy
     settings.links[backup.policyKey, default: LinkPolicy()].allowAutomatic = automatic
     return FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(mode: .auto, channels: [active, backup],
@@ -413,7 +421,7 @@ for i in 0...20 {
     let result = FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(mode: .auto,
         channels: [slowHome, fast], activeInterface: activeName, emergencyBadStreak: 0,
         betterCandidateStreak: upgradeStreaks, homeHealthyStreak: homeStreak,
-        lastSwitchAt: changed, now: time, settings: .default))
+        lastSwitchAt: changed, now: time, settings: originalSettings))
     upgradeStreaks = result.nextBetterCandidateStreak
     homeStreak = result.nextHomeHealthyStreak
     if let target = result.targetInterface {
@@ -444,7 +452,7 @@ func scheduled(_ manual: Bool, _ used: Int = 0) -> Bool {
 expect(!scheduled(false) && scheduled(true), "manual mode blocks automatic startup test")
 testSettings.speedtestIntervalSec = 120
 testSettings.links[iphoneGood.policyKey, default: LinkPolicy()].dailyMiB = 1
-expect(scheduled(false, 524288) && !scheduled(false, 524289), "respect full download budget")
+expect(scheduled(false, 262144) && !scheduled(false, 262145), "respect combined download and upload budget")
 testSettings.links[iphoneGood.policyKey]?.automaticTests = false
 expect(!scheduled(false) && scheduled(true), "per-link test opt out")
 expect((try? JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(testSettings))) == testSettings, "link preferences survive restart")
