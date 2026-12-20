@@ -13,6 +13,9 @@ public struct NetworkServiceEntry: Equatable {
     var interfaceType: String? = nil
     // Keep historical svc: keys separate from names used to change service order.
     var legacyName: String? = nil
+    // The localized SC label can have an extra transport suffix. The command
+    // may require the configured service name from the very same SC snapshot.
+    var storedName: String? = nil
     var discoveryName: String { legacyName ?? name }
 }
 
@@ -363,9 +366,13 @@ public final class NetworkDiscovery {
               let current = SCNetworkSetCopyCurrent(preferences),
               let order = SCNetworkSetGetServiceOrder(current) as? [String],
               let services = SCNetworkSetCopyServices(current) as? [SCNetworkService],
-              !order.isEmpty, order.count == services.count, Set(order).count == order.count else {
+              !order.isEmpty, order.count <= services.count, Set(order).count == order.count else {
             return nil
         }
+        // A successful networksetup write may remove unplugged adapters from
+        // ServiceOrder while leaving them configured in the set. Resolve every
+        // ordered ID, but never invent positions for the unordered members.
+        let configured = SCPreferencesGetValue(preferences, "NetworkServices" as CFString) as? [String: [String: Any]]
         var result: [NetworkServiceEntry] = []
         for (index, id) in order.enumerated() {
             guard let service = services.first(where: { SCNetworkServiceGetServiceID($0) as String? == id }),
@@ -376,9 +383,10 @@ public final class NetworkDiscovery {
             let device = interface.flatMap { SCNetworkInterfaceGetBSDName($0) as String? }
             let port = interface.flatMap { SCNetworkInterfaceGetLocalizedDisplayName($0) as String? }
             let type = interface.flatMap { SCNetworkInterfaceGetInterfaceType($0) as String? }
+            let storedName = configured?[id]?["UserDefinedName"] as? String
             result.append(NetworkServiceEntry(index: index + 1, name: name, hardwarePort: port ?? "",
                                               device: device ?? "", isEnabled: SCNetworkServiceGetEnabled(service),
-                                              interfaceType: type))
+                                              interfaceType: type, storedName: storedName))
         }
         return result
     }

@@ -65,6 +65,7 @@ func runAllTests() async {
     await runHotspotAdapterTests()
     await testWirelessFlow()
     await testFullServiceOrder()
+    await testServiceNames()
     testDeviceDiscovery()
     await testCustomSSIDs()
 

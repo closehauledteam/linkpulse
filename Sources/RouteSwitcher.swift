@@ -150,8 +150,86 @@ public final class RouteSwitcher {
         return false
     }
 
-    private func reorder(_ order: [String]) -> CommandResult {
-        run("/usr/bin/sudo", ["-n", "/usr/sbin/networksetup", "-ordernetworkservices"] + order, 6)
+    private func reorder(_ order: [String], from snapshot: [NetworkServiceEntry]) -> CommandResult {
+        let byName = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.name, $0) })
+        let ordered = order.compactMap { byName[$0] }
+        let invalid = CommandResult(exitCode: 4, stdout: "", stderr: "Ambiguous network service order", timedOut: false)
+        guard ordered.count == snapshot.count, Set(order).count == snapshot.count else { return invalid }
+        let raw = ordered.map { $0.storedName ?? $0.name }
+        // The journal always uses the same keys as services(). Only translate
+        // names at the command boundary, for both failover and restoration.
+        let safe = zip(ordered, raw).allSatisfy { service, value in
+            !value.isEmpty && (byName[value] == nil || value == service.name)
+        } && Set(raw).count == raw.count
+        let first = safe ? raw : order
+        func submit(_ names: [String]) -> CommandResult {
+            run("/usr/bin/sudo", ["-n", "/usr/sbin/networksetup", "-ordernetworkservices"] + names, 6)
+        }
+        func rejection(_ result: CommandResult) -> String {
+            guard !result.timedOut, result.exitCode == 4 else { return "" }
+            return (result.stdout + "\n" + result.stderr).lowercased()
+        }
+        var result = submit(first)
+        if rejection(result).contains("not a recognized network service"), first != order,
+           services() == snapshot {
+            Diagnostics.shared.log("order retry display names")
+            result = submit(order)
+        }
+        if rejection(result).contains("wrong number of network services") {
+            // Some macOS releases expose only a subset of services to
+            // networksetup. Never infer that set from enabled flags alone.
+            let listing = run("/usr/sbin/networksetup", ["-listallnetworkservices"], 3)
+            if listing.exitCode == 0, !listing.timedOut,
+               let filtered = Self.commandSubset(listing.stdout, ordered: ordered,
+                   active: Set(NetworkDiscovery.activeIPv4Addresses().keys)),
+               services() == snapshot {
+                Diagnostics.shared.log("order retry listed count \(filtered.names.count) of \(ordered.count)")
+                result = submit(filtered.names)
+                if result.exitCode == 0 {
+                    // A hidden service may keep its old slot. Only take ownership
+                    // of that precise layout or the exact full order requested.
+                    let placed = Self.keepingUnlistedSlots(snapshot.map(\.name), order, listed: filtered.keys)
+                    if let actual = services()?.map(\.name),
+                       actual == placed || actual == order.filter(filtered.keys.contains) {
+                        settingsStore.defaults.set(actual, forKey: expectedOrder)
+                    }
+                }
+            }
+        }
+        if result.exitCode != 0 {
+            let reason = rejection(result)
+            let category = reason.contains("wrong number") ? "count" :
+                (reason.contains("not a recognized network service") ? "name" : "command")
+            Diagnostics.shared.log("order rejected \(category) code \(result.exitCode) count \(order.count)")
+        }
+        return result
+    }
+
+    static func keepingUnlistedSlots(_ current: [String], _ order: [String], listed: Set<String>) -> [String] {
+        var iterator = order.filter(listed.contains).makeIterator()
+        return current.map { listed.contains($0) ? iterator.next() ?? $0 : $0 }
+    }
+
+    static func commandSubset(_ output: String, ordered: [NetworkServiceEntry],
+                              active: Set<String>) -> (names: [String], keys: Set<String>)? {
+        var lines = output.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        if lines.first?.hasPrefix("An asterisk (*)") == true { lines.removeFirst() }
+        guard lines.count >= 2, lines.count < ordered.count else { return nil }
+        var mapped = [String: String]()
+        for line in lines {
+            let disabled = line.hasPrefix("*")
+            let name = disabled ? String(line.dropFirst()) : line
+            let matches = ordered.filter { $0.name == name || $0.storedName == name }
+            guard matches.count == 1, let match = matches.first, match.isEnabled != disabled,
+                  mapped[match.name] == nil else { return nil }
+            mapped[match.name] = name
+        }
+        // Keep every connected adapter. A missing unplugged adapter or VPN
+        // stays in the full SC snapshot for the eventual restore.
+        guard ordered.allSatisfy({ !$0.isEnabled || !active.contains($0.device) || mapped[$0.name] != nil }) else {
+            return nil
+        }
+        return (ordered.compactMap { mapped[$0.name] }, Set(mapped.keys))
     }
 
     private func changeGateway(_ gateway: String) -> CommandResult {
@@ -187,10 +265,12 @@ public final class RouteSwitcher {
             let current = list.map(\.name)
             let saved = settingsStore.loadOriginalServiceOrder()
             let ownsOrder = defaults.stringArray(forKey: expectedOrder) == current && saved != nil
+            let present = Set(current)
+            let surviving = saved?.filter(present.contains)
             let returning = ownsOrder && defaults.string(forKey: originalPrimary) == target &&
-                saved?.count == current.count && Set(saved ?? []) == Set(current)
+                surviving?.count == current.count && Set(surviving ?? []) == present
             // Return to the exact original order, including currently unplugged adapters.
-            let next = returning ? (saved ?? current) : [target] + current.filter { $0 != target }
+            let next = returning ? (surviving ?? current) : [target] + current.filter { $0 != target }
             if current != next {
                 if !ownsOrder {
                     let active = route()?.device
@@ -199,7 +279,7 @@ public final class RouteSwitcher {
                     settingsStore.saveOriginalServiceOrder(current)
                 }
                 defaults.set(next, forKey: expectedOrder)
-                result = reorder(next)
+                result = reorder(next, from: list)
                 guard result.exitCode == 0 else {
                     if services()?.map(\.name) == current { defaults.set(current, forKey: expectedOrder) }
                     return failure(result)
@@ -238,8 +318,9 @@ public final class RouteSwitcher {
         }
         if channel.serviceName != nil {
             clearGateway()
-            if let original = settingsStore.loadOriginalServiceOrder(),
-               original == defaults.stringArray(forKey: expectedOrder), original == services()?.map(\.name) {
+            if let original = settingsStore.loadOriginalServiceOrder(), let current = services()?.map(\.name),
+               current == defaults.stringArray(forKey: expectedOrder),
+               original.filter(Set(current).contains) == current {
                 clearOrder()
             }
         }
@@ -256,6 +337,12 @@ public final class RouteSwitcher {
         let l = L10n(lang: settingsStore.loadSettings().language)
         if result.timedOut {
             return .failed(l.t("Network change timed out", "Истекло время ожидания смены сети"))
+        }
+        if text.contains("wrong number of network services") {
+            return .failed(l.t("macOS expects a different number of services", "macOS ожидает другое число сетевых служб"))
+        }
+        if text.contains("not a recognized network service") {
+            return .failed(l.t("macOS did not recognize a service name", "macOS не распознала название сетевой службы"))
         }
         if text.contains("service") || text.contains("order") {
             return .failed(l.t("macOS rejected the service order", "macOS отклонила порядок сетевых служб") +
@@ -293,7 +380,8 @@ public final class RouteSwitcher {
     private func restore() -> Bool {
         let defaults = settingsStore.defaults
         if let original = settingsStore.loadOriginalServiceOrder() {
-            guard isAuthorized(), let current = services()?.map(\.name) else { return false }
+            guard isAuthorized(), let list = services() else { return false }
+            let current = list.map(\.name)
             let expected = defaults.stringArray(forKey: expectedOrder)
             let common = Set(current).intersection(expected ?? original)
             // Preserve manual changes and the positions of newly added services.
@@ -302,7 +390,7 @@ public final class RouteSwitcher {
                 var iterator = original.filter(surviving.contains).makeIterator()
                 let restored = current.map { surviving.contains($0) ? iterator.next() ?? $0 : $0 }
                 if current != restored {
-                    guard Set(restored) == Set(current), reorder(restored).exitCode == 0,
+                    guard Set(restored) == Set(current), reorder(restored, from: list).exitCode == 0,
                           verify({ services()?.map(\.name) == restored }) else { return false }
                 }
             }
