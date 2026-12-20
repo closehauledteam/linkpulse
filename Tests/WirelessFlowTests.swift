@@ -16,6 +16,7 @@ private final class SimulatedRadio: HotspotRouting {
     var missingPrimaryIP = false
     var missingSSID = false
     var usb = false
+    var usbInterface = "en5"
     var usbActive = false
     var scanCount = 0
     var routeDelay = 0
@@ -23,8 +24,8 @@ private final class SimulatedRadio: HotspotRouting {
     var httpsFailures = 0
     var backupChecks = 0
     func httpsOK(_ interface: String) -> Bool {
-        // en5 remains present when its upstream fails. Only Wi-Fi changes SSID.
-        if interface == "en5" { return usbOnline }
+        // The adapter can remain present when its upstream fails.
+        if interface == usbInterface { return usbOnline }
         checks[ssid, default: 0] += 1
         if offline.contains(ssid) { return false }
         guard ssid == "Phone" else { return true }
@@ -75,7 +76,7 @@ private final class SimulatedRadio: HotspotRouting {
             kind: .wifi, isPrimaryDefaultRoute: !usbActive && !waitingForRoute)]
         if (ssid == "Home" && missingPrimaryIP) || (ssid == "Phone" && missingBackup) { networks.removeAll() }
         if usb {
-            networks.append(DiscoveredInterface(interfaceName: "en5", serviceName: "iPhone USB",
+            networks.append(DiscoveredInterface(interfaceName: usbInterface, serviceName: "iPhone USB",
                 hardwarePort: "iPhone USB", ipAddress: "172.20.10.3", gateway: "172.20.10.1",
                 ssid: nil, kind: .iphoneUSB, isPrimaryDefaultRoute: usbActive))
         }
@@ -112,6 +113,7 @@ func testWirelessFlow() async {
     await exerciseBackup(saved: true, lowPower: true)
     await testBackupSelection()
     await testFailedRouteCooldown()
+    await testUSBReconnection()
     for failure in TimingFailure.allCases {
         await testSwitchTiming(failure, checks: 1)
         await testSwitchTiming(failure, checks: 3)
@@ -131,6 +133,79 @@ func testWirelessFlow() async {
 }
 
 private enum TimingFailure: CaseIterable { case lowUpload, lostInternet, lostRoute }
+
+@MainActor
+private func testUSBReconnection() async {
+    let suite = "LinkPulse.Replug.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = SettingsStore(defaults: defaults)
+    var prefs = AppSettings.default
+    prefs.homeWiFiSSID = "Home"
+    prefs.backups = [.device("usb:iphone")]
+    prefs.antiFlapCooldownSec = 45
+    prefs.failoverChecks = 2
+    store.saveSettings(prefs)
+    let mock = SimulatedRadio()
+    mock.time = Date(timeIntervalSinceReferenceDate: 2_000_000_000)
+    let transfer = SimulatedTransfer(radio: mock)
+    var routes: [String] = []
+    let engine = FailoverEngine(store: store, prober: transfer, powerMode: { false },
+        radio: mock, clock: { mock.time }, testRoute: { channel in
+            routes.append(channel.interfaceName)
+            mock.usbActive = channel.isUSBPhone
+            return .success
+        }, testHint: { _ in }, discover: { mock.discover() })
+    defer { engine.stop() }
+    func tick(_ seconds: TimeInterval) async {
+        mock.time.addTimeInterval(seconds)
+        await engine.runProbeCycle(forceSpeedtest: false)
+        for _ in 0..<500 {
+            if !engine.isSwitching && !engine.isRunningSpeedtest && !engine.isProbing { return }
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        expect(false, "USB reconnection did not settle")
+    }
+
+    await tick(0)
+    await tick(10)
+    await tick(1)
+    expect(routes.isEmpty && engine.backupUnavailable, "A missing cable flags the USB backup as unavailable")
+    mock.usb = true
+    mock.usbOnline = false
+    await tick(1)
+    expect(routes.isEmpty && engine.backupUnavailable, "A USB address alone cannot initiate failover")
+    mock.usbOnline = true
+    await tick(2)
+    await tick(2)
+    expect(routes == ["en5"] && engine.activeChannel?.isUSBPhone == true && !engine.backupUnavailable,
+           "A newly reachable USB modem takes over while the primary is still slow")
+
+    // macOS falls back to Wi-Fi when the cable is removed. Reconnecting
+    // the same phone can allocate a different interface number.
+    mock.usb = false
+    mock.usbActive = false
+    await tick(5)
+    expect(engine.activeChannel?.ssid == "Home" && engine.backupUnavailable &&
+           !engine.channels.contains(where: { $0.isUSBPhone }),
+           "Unplugging the active modem removes its stale availability")
+    mock.usbInterface = "en24"
+    mock.usb = true
+    await tick(5)
+    expect(routes == ["en5"], "Replugging during the pause cannot cause rapid switching")
+    await tick(46)
+    await tick(10)
+    await tick(1)
+    expect(routes == ["en5", "en24"] && engine.activeChannel?.interfaceName == "en24",
+           "The configured USB family follows a reconnected device on its new interface")
+    await transfer.restore()
+    await tick(61)
+    await tick(10)
+    await tick(1)
+    expect(routes == ["en5", "en24", "en0"] && engine.activeChannel?.ssid == "Home" &&
+           engine.settings.backups == prefs.backups && !mock.usbActive,
+           "After a cable cycle the restored primary wins without editing the backup list")
+}
 
 @MainActor
 private func testFailedRouteCooldown() async {
@@ -178,6 +253,10 @@ private func testFailedRouteCooldown() async {
     await tick(1)
     expect(attempts == ["en5"] && engine.events.isEmpty,
            "A failed USB route is attempted once after two low uploads and is not logged as a switch")
+    let l = L10n(lang: prefs.language)
+    expect(engine.backupPrompt?.contains(l.errDeviceRoute) == true &&
+           engine.backupDetail?.contains(l.errDeviceRoute) == true && engine.backupUnavailable,
+           "A reachable phone with a rejected system route shows a switching error instead of a cable prompt")
     secondUSB = true
     await tick(16)
     expect(engine.activeChannel?.needsBackup(at: mock.time, settings: engine.settings) == true &&

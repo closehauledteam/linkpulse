@@ -107,16 +107,17 @@ public final class FailoverEngine: ObservableObject {
     @Published public var settings: AppSettings {
         didSet {
             let checksChanged = oldValue.failoverChecks != settings.failoverChecks
+            let sameHome = WiFiSSID.same(oldValue.homeWiFiSSID, settings.homeWiFiSSID)
             if oldValue.retryMinutes != settings.retryMinutes, var session = radioSession {
                 // Keep elapsed time in the current wireless session.
                 session.nextCheck.addTimeInterval(Double(settings.retryMinutes - oldValue.retryMinutes) * 60)
                 radioSession = session
             }
-            if checksChanged || oldValue.routingPolicy != settings.routingPolicy || oldValue.homeWiFiSSID != settings.homeWiFiSSID ||
+            if checksChanged || oldValue.routingPolicy != settings.routingPolicy || !sameHome ||
                 oldValue.links != settings.links || oldValue.manualHomeInterfaces != settings.manualHomeInterfaces {
                 resetStreaks()
             }
-            let changedBackup = oldValue.backups != settings.backups || oldValue.homeWiFiSSID != settings.homeWiFiSSID ||
+            let changedBackup = oldValue.backups != settings.backups || !sameHome ||
                 oldValue.routingPolicy != settings.routingPolicy
             if changedBackup || checksChanged || oldValue.limits != settings.limits ||
                 oldValue.speedtestIntervalSec != settings.speedtestIntervalSec || oldValue.links != settings.links {
@@ -126,7 +127,6 @@ public final class FailoverEngine: ObservableObject {
             }
             if changedBackup {
                 let retained = Set(settings.backups.filter { oldValue.backups.contains($0) }.map(\.id))
-                let sameHome = oldValue.homeWiFiSSID.utf8.elementsEqual(settings.homeWiFiSSID.utf8)
                 joinFailures = joinFailures.filter { sameHome && retained.contains($0.key) }
                 blockedKeychains = blockedKeychains.filter { sameHome && retained.contains($0.key) }
                 settingsStore.deniedWiFiTargets.formIntersection(blockedKeychains.keys)
@@ -490,10 +490,26 @@ public final class FailoverEngine: ObservableObject {
         }
     }
 
+    func isBackupSSID(_ ssid: String) -> Bool {
+        WiFiSSID.same(radioSession?.phoneSSID, ssid) ||
+            settings.wifiBackups.contains { WiFiSSID.same($0.deviceName, ssid) }
+    }
+
+    func homeSelectionIssue(for ch: NetworkChannel) -> String? {
+        guard let ssid = ch.ssid, HotspotDevice.validSavedName(ssid) else {
+            return l10n.t("The Wi-Fi name is unavailable or invalid.", "Название сети Wi-Fi недоступно или некорректно.")
+        }
+        guard !isBackupSSID(ssid) else {
+            return l10n.t("Remove this Wi-Fi from Backups first.", "Сначала убери эту сеть из резервов.")
+        }
+        return nil
+    }
+
     public func toggleHomeWiFi(interfaceName: String) {
-        guard let ch = channels.first(where: { $0.interfaceName == interfaceName }) else { return }
-        if let ssid = ch.ssid, !ssid.isEmpty {
-            settings.homeWiFiSSID = settings.homeWiFiSSID == ssid ? "" : ssid
+        guard !isSwitching, let ch = channels.first(where: { $0.interfaceName == interfaceName }) else { return }
+        if ch.kind == .wifi {
+            guard homeSelectionIssue(for: ch) == nil, let ssid = ch.ssid else { return }
+            settings.homeWiFiSSID = WiFiSSID.same(settings.homeWiFiSSID, ssid) ? "" : ssid
         } else {
             if settings.manualHomeInterfaces.contains(interfaceName) {
                 settings.manualHomeInterfaces.removeAll { $0 == interfaceName }
@@ -518,7 +534,7 @@ public final class FailoverEngine: ObservableObject {
     func wifiLinkChanged(_ interface: String, ssid: String?, active: Bool? = nil) {
         guard let ch = channels.first(where: { $0.interfaceName == interface && $0.kind == .wifi }) else { return }
         let visible = ssid.flatMap { !$0.isEmpty && $0 != "<redacted>" ? $0 : nil }
-        let knownChange = visible != nil && ch.ssid != nil && visible != ch.ssid
+        let knownChange = visible != nil && ch.ssid != nil && !WiFiSSID.same(visible, ch.ssid)
         guard active == false || knownChange else { return }
         networkChanged = true
         discardConnections([ch])
@@ -812,7 +828,7 @@ public final class FailoverEngine: ObservableObject {
         if let configured = settings.links[channel.policyKey] { return configured }
         var policy = LinkPolicy()
         let onHotspot = channel.kind == .wifi && channel.ssid != nil &&
-            (radioSession?.phoneSSID == channel.ssid || settings.backupRank(channel) != nil)
+            (WiFiSSID.same(radioSession?.phoneSSID, channel.ssid) || settings.backupRank(channel) != nil)
         // Preserve the reserve for real traffic. Health checks still run.
         if onHotspot || ((channel.kind == .iphoneUSB || channel.kind == .androidUSB) &&
             settings.thresholdPolicy && !channel.isHomeWiFi && channels.contains(where: { $0.isHomeWiFi })) {
@@ -994,21 +1010,24 @@ public final class FailoverEngine: ObservableObject {
         let updated = channels.map { item -> NetworkChannel in
             var ch = item
             ch.customName = settings.customNamesByKey[ch.policyKey]
-            if ch.kind == .wifi, let ssid = ch.ssid, !ssid.isEmpty {
-                ch.isHomeWiFi = ssid == settings.homeWiFiSSID
-            } else {
-                ch.isHomeWiFi = settings.manualHomeInterfaces.contains(ch.interfaceName)
-            }
+            ch.isHomeWiFi = isHomeInterface(ch.interfaceName, kind: ch.kind, ssid: ch.ssid)
             return ch
         }
         if updated != channels { channels = updated }
     }
 
     private func isHomeInterface(item: DiscoveredInterface) -> Bool {
-        if item.kind == .wifi, let ssid = item.ssid, !ssid.isEmpty {
-            return ssid.utf8.elementsEqual(settings.homeWiFiSSID.utf8)
+        isHomeInterface(item.interfaceName, kind: item.kind, ssid: item.ssid)
+    }
+
+    private func isHomeInterface(_ interface: String, kind: ChannelKind, ssid: String?) -> Bool {
+        // A Wi-Fi interface persists across networks. Its name alone must
+        // never turn an unknown network into the primary connection.
+        if kind == .wifi {
+            guard let ssid, !ssid.isEmpty, ssid != "<redacted>" else { return false }
+            return WiFiSSID.same(ssid, settings.homeWiFiSSID)
         }
-        return settings.manualHomeInterfaces.contains(item.interfaceName)
+        return settings.manualHomeInterfaces.contains(interface)
     }
 
     // MARK: - Pure Failover Decision Engine (Unit-Testable)
@@ -1272,7 +1291,7 @@ extension FailoverEngine {
 
     func returnHomeNow() {
         guard mode != .locked, !stopped, !sleeping, !isSwitching, let session = radioSession,
-              session.matches(settings), radio.currentSSID() == session.phoneSSID else { return }
+              session.matches(settings), WiFiSSID.same(radio.currentSSID(), session.phoneSSID) else { return }
         launchRadio { try await self.checkHome(session, manual: true) }
     }
 
@@ -1327,6 +1346,12 @@ extension FailoverEngine {
         } else if settings.hasDeviceBackups && !isAuthorized && testRoute == nil &&
                   channels.contains(where: { settings.matchesBackupDevice($0) && $0.httpOK }) {
             hint = l.t("Allow device switching in Settings.", "Разреши переход на устройство в настройках.")
+        } else if let device = channels.first(where: { settings.matchesBackupDevice($0) && $0.httpOK &&
+            !$0.isActive && !canRetry($0.interfaceName, now: clock()) }) {
+            hint = device.connectionName + " · " + l.errDeviceRoute
+        } else if channels.contains(where: { settings.matchesBackupDevice($0) && $0.isUSBPhone }) {
+            hint = l.t("Check cellular data and Personal Hotspot on the connected phone.",
+                       "Проверь мобильные данные и режим модема на подключённом телефоне.")
         } else if settings.backups.contains(where: { if case .device(let key) = $0 { return key.hasPrefix("usb:") }; return false }) {
             hint = l.t("Connect a phone over USB and enable Personal Hotspot.",
                        "Подключи телефон по USB и включи режим модема.")
@@ -1438,7 +1463,7 @@ extension FailoverEngine {
             guard fresh.contains(active.interfaceName) else { return false }
             if active.kind == .wifi {
                 guard let name = radio.currentSSID(), active.ssid?.utf8.elementsEqual(name.utf8) == true,
-                      active.isHomeWiFi || radioSession?.phoneSSID == name else {
+                      active.isHomeWiFi || WiFiSSID.same(radioSession?.phoneSSID, name) else {
                     clearBackupPrompt()
                     activeBadChecks = 0
                     return false
@@ -1481,7 +1506,7 @@ extension FailoverEngine {
             if let session = radioSession, let config = session.configuration(in: settings),
                blockedKeychains[BackupTarget.wifi(config).id] == nil, now >= wirelessCooldown,
                settings.links["ssid:" + session.home]?.allowAutomatic != false,
-               let active, radio.currentSSID() == session.phoneSSID {
+               let active, WiFiSSID.same(radio.currentSSID(), session.phoneSSID) {
                 if active.kind != .wifi {
                     launchRadio {
                         try await self.joinPrimary(session.home, via: config)
@@ -1644,7 +1669,7 @@ extension FailoverEngine {
                     if !item.isPrimaryDefaultRoute {
                         let channel = NetworkChannel(interfaceName: item.interfaceName, serviceName: item.serviceName,
                             ipAddress: item.ipAddress, gateway: item.gateway, ssid: ssid, kind: .wifi, customName: nil,
-                            isActive: false, isHomeWiFi: ssid == settings.homeWiFiSSID, status: .healthy,
+                            isActive: false, isHomeWiFi: WiFiSSID.same(ssid, settings.homeWiFiSSID), status: .healthy,
                             score: 0, avgPingMs: check.ping.avgMs, jitterMs: check.ping.jitterMs,
                             packetLossPct: check.ping.packetLossPct, httpOK: true, ttfbMs: check.ttfbMs, speedMbps: nil,
                             lastSpeedTestAt: nil, lastProbeAt: clock(), history: [])
@@ -1706,7 +1731,7 @@ extension FailoverEngine {
         }
         wirelessStatus = l10n.t("Connecting to ", "Подключаюсь к ") + config.deviceName + "…"
         let name = try await joinBackup(config)
-        guard name != home else { throw HotspotFailure.changed }
+        guard !WiFiSSID.same(name, home) else { throw HotspotFailure.changed }
         do {
             _ = try await checkedWiFi(name)
         } catch {
@@ -1751,7 +1776,7 @@ extension FailoverEngine {
                 let pair = await prober.probeSpeed(interface: item.interfaceName, sizeKB: settings.speedtestSizeKB)
                 accountTransfer(pair, key: key)
                 try Task.checkCancellation()
-                guard radio.currentSSID() == home else { throw HotspotFailure.changed }
+                guard WiFiSSID.same(radio.currentSSID(), home) else { throw HotspotFailure.changed }
                 let test = settings.limits.classify(download: pair.failure == nil ? pair.speedMbps : nil,
                                                     upload: pair.uploadFailure == nil ? pair.uploadMbps : nil)
                 guard test == .recovered else { throw HotspotFailure.slowHome }
@@ -1762,7 +1787,7 @@ extension FailoverEngine {
             // A scan failure usually means we never left the phone. Do not steal a
             // different network selected by the user while the test was running.
             try Task.checkCancellation()
-            guard radio.currentSSID() == home else { throw error }
+            guard WiFiSSID.same(radio.currentSSID(), home) else { throw error }
             guard !manual && !backupDown else { radioSession = nil; throw error }
             guard session.matches(settings) else { throw HotspotFailure.changed }
             let name = try await joinBackup(config)
@@ -1873,7 +1898,7 @@ extension FailoverEngine {
         let unavailable = l.t("Unavailable", "Недоступно")
         let current = activeChannel
         if let active = current, target.matches(active) ||
-            (active.kind == .wifi && active.ssid == radioSession?.phoneSSID &&
+            (active.kind == .wifi && WiFiSSID.same(active.ssid, radioSession?.phoneSSID) &&
              target.wifiConfig != nil && radioSession?.configuration(in: settings) == target.wifiConfig) {
             guard active.httpOK else { return missing(l.t("No internet", "Нет интернета")) }
             return Availability(label: active.connectionName, status: l.t("In use", "Используется"), state: .active)
@@ -1915,6 +1940,9 @@ extension FailoverEngine {
         }
         if settings.links[device.policyKey]?.allowAutomatic == false {
             return missing(l.t("Disabled", "Отключено"))
+        }
+        if !canRetry(device.interfaceName, now: clock()) {
+            return missing(l.t("Switch failed", "Ошибка переключения"), l.errDeviceRoute)
         }
         return missing(l.t("Not ready", "Не готово"), l.t("Check the device and internet access.", "Проверь устройство и доступ в интернет."))
     }

@@ -65,6 +65,8 @@ func runAllTests() async {
     await runHotspotAdapterTests()
     await testWirelessFlow()
     await testFullServiceOrder()
+    testDeviceDiscovery()
+    await testCustomSSIDs()
 
 
 // 1. Test parseNetworkServiceOrder
@@ -637,14 +639,22 @@ private func testFullServiceOrder() async {
                    entry("Inactive VPN", "", enabled: false), entry("VPN", "")]
     var services = initial
     var writes: [[String]] = []
+    var pending: [String] = []
+    var routeReads = 0
     let route = RouteSwitcher(settingsStore: store, services: { services }, run: { executable, args, _ in
         var text = ""
         if executable == "/usr/sbin/netstat" {
-            text = "default 192.0.2.1 UGScg " + (services.first?.device == "en6" ? "en6" : "en0")
+            routeReads += 1
+            let current = services.first?.device == "en6" ? "en6" : "en0"
+            text = "default 192.0.2.1 UGScg " + (pending.isEmpty ? current : pending.removeFirst())
         } else if args.contains("-ordernetworkservices") && !args.contains("-l") {
             let names = Array(args.dropFirst(3))
             writes.append(names)
             services = names.compactMap { name in services.first(where: { $0.name == name }) }
+            if names.first == "iPhone USB" {
+                routeReads = 0
+                pending = ["en6", "en0", "en0"]
+            }
         }
         return CommandResult(exitCode: 0, stdout: text, stderr: "", timedOut: false)
     })
@@ -656,6 +666,19 @@ private func testFullServiceOrder() async {
                "Use the BSD device's service name while retaining unrelated and disabled services")
     } else {
         expect(false, "A unique interface resolves a localized display name")
+    }
+    expect(routeReads >= 6 && pending.isEmpty, "A momentary matching USB route does not count as a stable switch")
+    let home = makeChannel(iface: "en0", service: "Wi-Fi", kind: .wifi, isActive: false, isHome: true)
+    if case .success = await route.switchTo(channel: home) {
+        expect(services == initial && store.loadOriginalServiceOrder() == nil,
+               "Automatic failback restores the exact order including disconnected services")
+    } else {
+        expect(false, "Return from USB to the original interface")
+    }
+    if case .success = await route.switchTo(channel: phone) {
+        expect(routeReads >= 6 && pending.isEmpty, "Consecutive USB switches also verify stability")
+    } else {
+        expect(false, "USB remains selectable after a complete return")
     }
     expect(route.restoreOriginalOrderSync() && services == initial, "Restore the complete original service order")
     services.append(entry("Second address", "en6"))

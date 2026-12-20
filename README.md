@@ -1,4 +1,4 @@
-# LinkPulse 1.2.6 · Wi-Fi and USB failover for macOS
+# LinkPulse 1.2.7 · Wi-Fi and USB failover for macOS
 
 This fork of [LinkPulse](https://github.com/KaKyHaC/linkpulse) monitors a primary Wi-Fi network. It tries backups in order when download or upload speed stays below the threshold for the selected number of tests. The list can contain any combination of saved Wi-Fi networks, nearby iPhone hotspots and network devices. Two networks sharing one internet provider cannot protect against the same upstream outage.
 
@@ -11,8 +11,8 @@ These previews use simulated measurements. See the [English dashboard](docs/scre
 ## Set up the Mac
 
 1. Run `./scripts/test.sh`, then `./scripts/build.sh` with the macOS command line tools. Copy `build/LinkPulse.app` to Applications. This local build is ad-hoc signed. Launch LinkPulse from Applications. It lives in the menu bar and opens Settings on first launch.
-2. Connect to the primary Wi-Fi, allow Location access to identify its name, then click **Use current Wi-Fi**. Check the exact name before continuing. Keep **Prefer primary Wi-Fi** under Advanced.
-3. Under **Backups**, click **+** and add the devices and Wi-Fi networks to use. Move entries up or down with the arrows. The top available entry wins. Remove an entry with the minus button. An empty list turns off backup selection for the named primary. The previous selection migrates on upgrade without adding new networks.
+2. In **Primary Wi-Fi**, choose a saved network, type its exact name or click **Use current Wi-Fi** while connected to it. Allow Location access so macOS can identify the network. A fresh install has no preset primary name. Keep **Prefer primary Wi-Fi** under Advanced.
+3. Under **Backups**, click **+** to add a device or choose **Wi-Fi network…** and select or type a saved name. Names are matched exactly, including case and spaces. The primary network cannot also be a backup. Use the arrows to put the preferred backup first. Remove entries with the minus button. An empty list turns off backup selection for the named primary. Upgrading keeps your choices.
 4. In **Switch on low speed**, adjust the lower and return limits in Mbps. Click **Apply** after editing. Set a lower limit to zero to ignore that direction.
 5. Set the intervals and number of failed checks in **Checks & switching**. Changes are saved automatically.
 6. Turn on **Automatic switching** on the dashboard. Turn it off for monitoring only. This choice survives a restart. **More → Lock connection** also blocks manual switches. Settings are available in English and Russian.
@@ -49,7 +49,9 @@ A missing route can also trigger a switch after the selected number of failed ch
 | Schedule | Every 30 s, with a shorter confirmation interval after an initial low result |
 | Connection failure | Two bad health checks with independent handling of outages and severe packet loss |
 
-**USB** offers simultaneous monitoring. Turn on Personal Hotspot, plug in the iPhone, trust your Mac and turn off *Disable unless needed* for iPhone USB. LinkPulse reads the complete service order from SystemConfiguration and matches a unique enabled service to the probed interface. It keeps disabled services in the order without enabling them. This route uses the original LinkPulse account-wide administrator rule explained below. It is not installed during the build. With thresholds enabled and home selected, scheduled mobile tests are off by default. You can enable them and set a daily test budget for that link. Health probes verify that the backup can reach the internet.
+**USB** offers simultaneous monitoring. Turn on Personal Hotspot, plug in the iPhone, trust your Mac and turn off *Disable unless needed* for iPhone USB. LinkPulse uses macOS interface metadata to identify Wi-Fi and the phone. It reads the complete service order from SystemConfiguration and matches a unique enabled service to the probed interface. It keeps disabled services in the order without enabling them. This route uses the original LinkPulse account-wide administrator rule explained below. It is not installed during the build. With thresholds enabled and home selected, scheduled mobile tests are off by default. You can enable them and set a daily test budget for that link.
+
+Health probes measure internet access on the USB adapter even while Wi-Fi carries normal traffic. A switch is confirmed only when three consecutive checks show the requested adapter as the system's default IPv4 route. On returning to the original connection, LinkPulse restores the previous service order if it still controls the order and the list of services is unchanged.
 
 **Saved Wi-Fi** accepts the exact name of a WPA2 or WPA3 Personal network, including a phone hotspot. Join it once in macOS, save it and return to your main Wi-Fi. LinkPulse first relies on the saved macOS profile unless you opt into Keychain access. It checks visibility about once a minute and when you click **Check**. Visibility alone does not establish internet access. The **ⓘ** button on a saved Wi-Fi entry opens its options. **Test switch** connects to the selected network, checks HTTPS, then tries to reconnect to the primary network. This test can interrupt calls and use mobile data. If it fails, LinkPulse distinguishes joining Wi-Fi, obtaining an IPv4 route and reaching the internet. A slow DHCP response leaves all three HTTPS attempts available. If macOS cannot join, first reconnect from the Mac Wi-Fi menu and check the saved password.
 

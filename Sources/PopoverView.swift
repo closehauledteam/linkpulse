@@ -343,7 +343,8 @@ public struct PopoverView: View {
                         if let detail = engine.backupDetail {
                             Text(detail).fixedSize(horizontal: false, vertical: true)
                         }
-                        if let hint = engine.backupPrompt, engine.mode == .auto, hint != engine.backupDetail {
+                        if let hint = engine.backupPrompt, engine.mode == .auto,
+                           engine.backupDetail?.contains(hint) != true {
                             Text(hint).fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -472,9 +473,13 @@ public struct PopoverView: View {
                                 Label(ch.displayName, systemImage: ch.kind.systemImage).font(.headline)
                                 Spacer()
                                 if ch.kind == .wifi {
+                                    let issue = engine.homeSelectionIssue(for: ch)
                                     Button { engine.toggleHomeWiFi(interfaceName: ch.interfaceName) } label: {
                                         Image(systemName: ch.isHomeWiFi ? "house.fill" : "house")
-                                    }.disabled(engine.isSwitching).help(l.homeWiFiTooltip)
+                                    }
+                                    .disabled(engine.isSwitching || issue != nil)
+                                    .help(issue ?? l.homeWiFiTooltip)
+                                    .accessibilityLabel(issue ?? l.homeWiFiTooltip)
                                 }
                                 Button { toggleRename(for: ch) } label: { Image(systemName: "pencil") }
                                     .help(l.renameTooltip)
@@ -596,13 +601,16 @@ public struct PopoverView: View {
                 Spacer()
 
                 if ch.kind == .wifi {
+                    let issue = engine.homeSelectionIssue(for: ch)
                     Button(action: { engine.toggleHomeWiFi(interfaceName: ch.interfaceName) }) {
                         Image(systemName: "house.fill")
                             .font(.system(size: 11))
                             .foregroundColor(ch.isHomeWiFi ? .blue : .secondary.opacity(0.45))
                     }
                     .buttonStyle(.plain)
-                    .help(l.homeWiFiTooltip)
+                    .disabled(engine.isSwitching || issue != nil)
+                    .help(issue ?? l.homeWiFiTooltip)
+                    .accessibilityLabel(issue ?? l.homeWiFiTooltip)
                 }
 
                 Button(action: { toggleRename(for: ch) }) {

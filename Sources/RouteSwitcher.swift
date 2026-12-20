@@ -18,6 +18,7 @@ public final class RouteSwitcher {
     private let run: Command
     private let readServices: ServiceReader
     private let expectedOrder = "LinkPulse.appliedOrder"
+    private let originalPrimary = "LinkPulse.originalPrimaryService"
     private let expectedGateway = "LinkPulse.appliedGateway"
     private var closing = false
 
@@ -52,8 +53,13 @@ public final class RouteSwitcher {
 
     @discardableResult
     public func refreshAuthorization() -> Bool {
-        let res = run("/usr/bin/sudo", ["-n", "-l", "/usr/sbin/networksetup", "-ordernetworkservices", "Wi-Fi"], 2)
-        let ok = res.exitCode == 0
+        // Check the existing permission using a service actually present on this Mac.
+        // sudo -l only lists permission and never applies the order.
+        guard let name = readServices()?.first(where: { $0.isEnabled && !$0.name.isEmpty })?.name else {
+            invalidateAuthorizationCache()
+            return false
+        }
+        let ok = run("/usr/bin/sudo", ["-n", "-l", "/usr/sbin/networksetup", "-ordernetworkservices", name], 2).exitCode == 0
         authLock.lock()
         cachedAuthorized = ok
         authLock.unlock()
@@ -131,6 +137,19 @@ public final class RouteSwitcher {
         return false
     }
 
+    // macOS may briefly publish the requested route while reconfiguring DHCP.
+    // Require consecutive unscoped defaults, not just a single matching snapshot.
+    private func stableRoute(_ interface: String) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        var matches = 0
+        repeat {
+            matches = route()?.device == interface ? matches + 1 : 0
+            if matches == 3 { return true }
+            Thread.sleep(forTimeInterval: 0.25)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return false
+    }
+
     private func reorder(_ order: [String]) -> CommandResult {
         run("/usr/bin/sudo", ["-n", "/usr/sbin/networksetup", "-ordernetworkservices"] + order, 6)
     }
@@ -151,22 +170,32 @@ public final class RouteSwitcher {
     private func apply(_ channel: NetworkChannel) -> SwitchOutcome {
         guard !closing, isAuthorized() else { return .needsAuthorization }
         let defaults = settingsStore.defaults
+        let l = L10n(lang: settingsStore.loadSettings().language)
+        let unconfirmed = l.t("IPv4 route not confirmed", "Маршрут IPv4 не подтверждён")
         let result: CommandResult
         if let displayName = channel.serviceName {
             guard let list = services(), !channel.interfaceName.isEmpty else {
-                return .failed("Network service unavailable")
+                return .failed(l.t("Network service unavailable", "Сетевая служба недоступна"))
             }
             // A localized name may differ from the actual service name. Only
             // use the unique enabled service associated with the probed device.
             let matches = list.filter { $0.isEnabled && $0.device == channel.interfaceName }
             guard matches.count == 1, let target = matches.first?.name,
                   !list.contains(where: { $0.name == displayName && $0.name != target }) else {
-                return .failed("Network service unavailable or ambiguous")
+                return .failed(l.t("Network service unavailable or ambiguous", "Не удалось определить сетевую службу"))
             }
             let current = list.map(\.name)
-            let next = [target] + current.filter { $0 != target }
+            let saved = settingsStore.loadOriginalServiceOrder()
+            let ownsOrder = defaults.stringArray(forKey: expectedOrder) == current && saved != nil
+            let returning = ownsOrder && defaults.string(forKey: originalPrimary) == target &&
+                saved?.count == current.count && Set(saved ?? []) == Set(current)
+            // Return to the exact original order, including currently unplugged adapters.
+            let next = returning ? (saved ?? current) : [target] + current.filter { $0 != target }
             if current != next {
-                if defaults.stringArray(forKey: expectedOrder) != current || settingsStore.loadOriginalServiceOrder() == nil {
+                if !ownsOrder {
+                    let active = route()?.device
+                    let previous = list.filter { $0.isEnabled && !$0.device.isEmpty && $0.device == active }
+                    defaults.set(previous.count == 1 ? previous.first?.name : nil, forKey: originalPrimary)
                     settingsStore.saveOriginalServiceOrder(current)
                 }
                 defaults.set(next, forKey: expectedOrder)
@@ -179,7 +208,7 @@ public final class RouteSwitcher {
             if settingsStore.loadDidOverrideDefaultRoute(), route()?.device != channel.interfaceName {
                 guard let gateway = channel.gateway else {
                     _ = restore()
-                    return .failed("Missing gateway")
+                    return .failed(l.errNoGateway(channel.interfaceName))
                 }
                 let change = changeGateway(gateway)
                 guard change.exitCode == 0 else {
@@ -188,8 +217,10 @@ public final class RouteSwitcher {
                 }
             }
         } else {
-            guard let gateway = channel.gateway, let current = route() else { return .failed("Missing IPv4 gateway") }
-            if current.device == channel.interfaceName { return .success }
+            guard let gateway = channel.gateway, let current = route() else { return .failed(l.errNoGateway(channel.interfaceName)) }
+            if current.device == channel.interfaceName {
+                return stableRoute(channel.interfaceName) ? .success : .failed(unconfirmed)
+            }
             if !settingsStore.loadDidOverrideDefaultRoute() || defaults.string(forKey: expectedGateway) != current.gateway {
                 settingsStore.saveOriginalDefaultGateway(current.gateway)
             }
@@ -201,21 +232,42 @@ public final class RouteSwitcher {
                 return failure(result)
             }
         }
-        guard verify({ route()?.device == channel.interfaceName }) else {
+        guard stableRoute(channel.interfaceName) else {
             _ = restore()
-            return .failed("IPv4 route not confirmed · \(channel.interfaceName)")
+            return .failed(unconfirmed + " · " + channel.interfaceName)
         }
-        if channel.serviceName != nil { clearGateway() }
+        if channel.serviceName != nil {
+            clearGateway()
+            if let original = settingsStore.loadOriginalServiceOrder(),
+               original == defaults.stringArray(forKey: expectedOrder), original == services()?.map(\.name) {
+                clearOrder()
+            }
+        }
         return .success
     }
 
     private func failure(_ result: CommandResult) -> SwitchOutcome {
-        let text = result.stderr.lowercased()
+        let text = (result.stderr + "\n" + result.stdout).lowercased()
         if text.contains("password is required") || text.contains("not allowed") {
             invalidateAuthorizationCache()
             return .needsAuthorization
         }
-        return .failed(result.stderr.isEmpty ? "Network command failed (\(result.exitCode))" : result.stderr)
+        // Keep command output, which can include network names, out of diagnostics.
+        let l = L10n(lang: settingsStore.loadSettings().language)
+        if result.timedOut {
+            return .failed(l.t("Network change timed out", "Истекло время ожидания смены сети"))
+        }
+        if text.contains("service") || text.contains("order") {
+            return .failed(l.t("macOS rejected the service order", "macOS отклонила порядок сетевых служб") +
+                           " (\(result.exitCode))")
+        }
+        return .failed(l.t("Network command failed", "Ошибка смены сети") + " (\(result.exitCode))")
+    }
+
+    private func clearOrder() {
+        settingsStore.saveOriginalServiceOrder(nil)
+        settingsStore.defaults.removeObject(forKey: expectedOrder)
+        settingsStore.defaults.removeObject(forKey: originalPrimary)
     }
 
     private func clearGateway() {
@@ -254,8 +306,7 @@ public final class RouteSwitcher {
                           verify({ services()?.map(\.name) == restored }) else { return false }
                 }
             }
-            settingsStore.saveOriginalServiceOrder(nil)
-            defaults.removeObject(forKey: expectedOrder)
+            clearOrder()
         }
         if settingsStore.loadDidOverrideDefaultRoute() {
             guard isAuthorized(), let gateway = settingsStore.loadOriginalDefaultGateway(),

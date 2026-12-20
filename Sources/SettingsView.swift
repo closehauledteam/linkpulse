@@ -75,7 +75,8 @@ struct WiFiNameField: View {
                     .fixedSize()
             } else if !choices.isEmpty {
                 Menu {
-                    ForEach(choices, id: \.self) { ssid in
+                    ForEach(choices.indices, id: \.self) { index in
+                        let ssid = choices[index]
                         Button {
                             name = ssid
                             save()
@@ -154,7 +155,7 @@ public struct SettingsView: View {
                           profile.security != .dynamicWEP else { return nil }
                     return ssid
                 } ?? []
-                return Set(names).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                return WiFiSSID.uniqueNames(names).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             }.value
             if !Task.isCancelled { knownNetworks = networks }
         }
@@ -225,15 +226,15 @@ public struct SettingsView: View {
                 }
             }
             WiFiNameField(l: l, label: l.t("Primary Wi-Fi name", "Название основной сети"),
-                          placeholder: l.t("Network name", "Название сети"),
-                          choices: knownNetworks.filter { !isBackup($0) }, saved: home,
+                          placeholder: l.homeWiFiPlaceholder,
+                          choices: knownNetworks.filter { !engine.isBackupSSID($0) }, saved: home,
                           name: $homeSSIDInput, canSave: changed && validHomeInput, save: saveHomeSSID)
                 .disabled(engine.isSwitching)
-                .onChange(of: home) { homeSSIDInput = $0 }
-                .onChange(of: homeSSIDInput) { _ in noCurrentNetwork = false }
+                .onChange(of: Data(home.utf8)) { _ in homeSSIDInput = home }
+                .onChange(of: Data(homeSSIDInput.utf8)) { _ in noCurrentNetwork = false }
 
             if !validHomeInput {
-                hint(isBackup(homeSSIDInput)
+                hint(engine.isBackupSSID(homeSSIDInput)
                         ? l.t("Primary and backup Wi-Fi must differ.", "Основная и резервная сети должны отличаться.")
                         : l.t("Enter a Wi-Fi name of up to 32 bytes.", "Название сети не должно превышать 32 байта."),
                      warning: true)
@@ -253,12 +254,8 @@ public struct SettingsView: View {
         }
     }
 
-    private func isBackup(_ ssid: String) -> Bool {
-        engine.settings.wifiBackups.contains { $0.deviceName.utf8.elementsEqual(ssid.utf8) }
-    }
-
     private var validHomeInput: Bool {
-        homeSSIDInput.isEmpty || (HotspotDevice.validSavedName(homeSSIDInput) && !isBackup(homeSSIDInput))
+        homeSSIDInput.isEmpty || (HotspotDevice.validSavedName(homeSSIDInput) && !engine.isBackupSSID(homeSSIDInput))
     }
 
     private func saveHomeSSID() {

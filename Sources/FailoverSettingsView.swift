@@ -117,7 +117,7 @@ struct FailoverSettingsView: View {
         .onChange(of: engine.settings.limits) { updated in draft = LimitDraft(updated) }
         .onChange(of: confirming) { ready in if !ready { trialID = nil } }
         .onChange(of: engine.settings.backups) { _ in trialID = nil }
-        .onChange(of: engine.settings.homeWiFiSSID) { _ in trialID = nil }
+        .onChange(of: Data(engine.settings.homeWiFiSSID.utf8)) { _ in trialID = nil }
         .onDisappear { closeEditor() }
     }
 
@@ -295,7 +295,8 @@ struct FailoverSettingsView: View {
                     .onAppear { enteringSSID = true }
                 if !options.isEmpty {
                     Menu(l.t("Known networks", "Из списка")) {
-                        ForEach(options, id: \.self) { ssid in
+                        ForEach(options.indices, id: \.self) { index in
+                            let ssid = options[index]
                             Button { backupSSID = ssid } label: { Text(verbatim: ssid) }
                         }
                     }

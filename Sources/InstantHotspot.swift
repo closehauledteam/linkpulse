@@ -6,6 +6,20 @@ import Foundation
 import ObjectiveC
 import Security
 
+// Swift String equality normalizes Unicode. Two visually identical network
+// names can be different SSIDs, even in the same list of saved profiles.
+enum WiFiSSID {
+    static func same(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let lhs, let rhs else { return false }
+        return lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
+    static func uniqueNames(_ names: [String]) -> [String] {
+        var seen = Set<Data>()
+        return names.filter { seen.insert(Data($0.utf8)).inserted }
+    }
+}
+
 struct HotspotDevice: Identifiable, Hashable {
     let id: String
     let name: String
@@ -408,7 +422,7 @@ private enum RadioJoin: Sendable {
         try Task.checkCancellation()
         guard HotspotDevice.validSavedName(home) else { throw HotspotFailure.unknownHome }
         guard HotspotDevice.validSavedName(backup) else { throw HotspotFailure.unknownPhone }
-        guard home != backup else { throw HotspotFailure.sameNetwork }
+        guard !WiFiSSID.same(home, backup) else { throw HotspotFailure.sameNetwork }
         guard let wifi = CWWiFiClient.shared().interface(), wifi.powerOn(),
               let name = wifi.interfaceName else { throw HotspotFailure.radio }
         guard try await isSaved(home, on: wifi, interface: name) else { throw HotspotFailure.unknownHome }

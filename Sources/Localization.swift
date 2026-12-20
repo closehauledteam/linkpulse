@@ -175,6 +175,10 @@ public struct L10n {
     public var notifAuthGranted: String { t("Auto-switching authorized", "Автопереключение разрешено") }
     public var errInstallRule: String { t("Failed to install system rule", "Не удалось установить системное правило") }
     public var errAuthRequired: String { t("One-time permission required in menu", "Разрешите переключение в настройках") }
+    var errDeviceRoute: String {
+        t("The device has internet, but macOS did not switch traffic to it.",
+          "На устройстве есть интернет, но macOS не переключила на него трафик.")
+    }
     public func errNoGateway(_ iface: String) -> String {
         t("No gateway for \(iface)", "Нет шлюза для \(iface)")
     }
@@ -189,7 +193,7 @@ public struct L10n {
     public var presetMaxSub: String { t("3s / 1MB", "3 с / 1 МБ") }
     public var basicHeader: String { t("Basic", "Основные") }
     public var homeWiFiLabel: String { t("Home Wi-Fi (priority failback)", "Основная сеть Wi-Fi") }
-    public var homeWiFiPlaceholder: String { t("e.g. Home_WiFi", "Название сети") }
+    public var homeWiFiPlaceholder: String { t("Network name", "Название сети") }
     public var saveButton: String { t("Save", "Сохранить") }
     public func useCurrentWiFi(_ ssid: String) -> String {
         t("Use current Wi-Fi: \(ssid)", "Использовать \(ssid)")

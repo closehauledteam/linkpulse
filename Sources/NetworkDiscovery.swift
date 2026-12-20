@@ -10,6 +10,10 @@ public struct NetworkServiceEntry: Equatable {
     public let hardwarePort: String
     public let device: String
     public let isEnabled: Bool
+    var interfaceType: String? = nil
+    // Keep historical svc: keys separate from names used to change service order.
+    var legacyName: String? = nil
+    var discoveryName: String { legacyName ?? name }
 }
 
 public struct DiscoveredInterface: Equatable {
@@ -30,6 +34,7 @@ public final class NetworkDiscovery {
     private var onChangeHandler: (() -> Void)?
     private var debounceWorkItem: DispatchWorkItem?
     private var cachedServices: [NetworkServiceEntry] = []
+    private var wifiInterfaces = Set<String>()
     private var serviceOrderDirty = true
     private var routingCache: (date: Date, defaultInterface: String?, gatewaysByInterface: [String: String])?
     private var lastCounters: [String: (bytes: UInt32, date: Date)] = [:]
@@ -147,18 +152,21 @@ public final class NetworkDiscovery {
 
         let services: [NetworkServiceEntry]
         if needsServiceRefresh {
+            wifiInterfaces = Set(CWWiFiClient.shared().interfaces()?.compactMap(\.interfaceName) ?? [])
+            // networksetup may omit devices or append a transport suffix. It
+            // supplies legacy policy labels, never an override of SC topology.
             let serviceOut = await ShellRunner.run(
                 executable: "/usr/sbin/networksetup",
                 arguments: ["-listnetworkserviceorder"],
-                timeout: 5.0
+                timeout: 2.0
             )
-            let parsed = Self.parseNetworkServiceOrder(serviceOut.stdout)
-            if !parsed.isEmpty {
-                cachedServices = parsed
+            let legacy = serviceOut.exitCode == 0 ? Self.parseNetworkServiceOrder(serviceOut.stdout) : []
+            services = Self.discoveryServices(system: Self.systemServiceOrder(), legacy: legacy, previous: cachedServices)
+            if !services.isEmpty {
+                cachedServices = services
                 serviceOrderDirty = false
                 lastServiceFetchAt = now
             }
-            services = parsed.isEmpty ? cachedServices : parsed
         } else {
             services = cachedServices
         }
@@ -199,12 +207,14 @@ public final class NetworkDiscovery {
             }
             let svc = serviceByDevice[iface]
             let hwPort = svc?.hardwarePort
-            let svcName = svc?.name
+            let svcName = svc?.discoveryName
             let gateway = routing.gatewaysByInterface[iface]
             let kind = Self.classifyInterface(
                 interfaceName: iface,
                 serviceName: svcName,
-                hardwarePort: hwPort
+                hardwarePort: hwPort,
+                interfaceType: svc?.interfaceType,
+                isCoreWiFi: wifiInterfaces.contains(iface)
             )
             let ssid: String? = (kind == .wifi) ? await Self.currentWiFiSSID(interface: iface) : nil
             let isDefault = (activePhysical == iface)
@@ -297,31 +307,52 @@ public final class NetworkDiscovery {
     public static func classifyInterface(
         interfaceName: String,
         serviceName: String?,
-        hardwarePort: String?
+        hardwarePort: String?,
+        interfaceType: String? = nil,
+        isCoreWiFi: Bool = false
     ) -> ChannelKind {
-        let combined = "\(serviceName ?? "") \(hardwarePort ?? "")".lowercased()
+        if isCoreWiFi || interfaceType == (kSCNetworkInterfaceTypeIEEE80211 as String) { return .wifi }
+        if interfaceType == (kSCNetworkInterfaceTypeBluetooth as String) { return .bluetooth }
+        if interfaceName.hasPrefix("feth") { return .androidUSB }
 
-        if combined.contains("iphone") || combined.contains("ipad") {
-            return .iphoneUSB
-        }
-        if combined.contains("wi-fi") || combined.contains("airport") || interfaceName == "en0" {
-            return .wifi
-        }
-        if combined.contains("bluetooth") {
-            return .bluetooth
-        }
-        if combined.contains("android") || combined.contains("samsung") || combined.contains("rndis") ||
-            combined.contains("ncm") || combined.contains("tether") || interfaceName.hasPrefix("feth") {
-            return .androidUSB
-        }
-        if combined.contains("ethernet") || combined.contains("lan") || combined.contains("ax88") ||
-            combined.contains("realtek") || combined.contains("usb 10/100") {
-            return .ethernet
-        }
-        if interfaceName.hasPrefix("en") {
-            return .ethernet
-        }
+        // A USB tether is often reported as Ethernet. Its hardware label
+        // distinguishes it from an ordinary Ethernet adapter. A user-assigned
+        // service name is only a fallback when hardware metadata is absent.
+        let port = (hardwarePort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = (port.isEmpty && interfaceType == nil ? serviceName ?? "" : port).lowercased()
+        if label.contains("iphone") || label.contains("ipad") { return .iphoneUSB }
+        if label.contains("wi-fi") || label.contains("airport") { return .wifi }
+        if label.contains("bluetooth") { return .bluetooth }
+        if label.contains("android") || label.contains("samsung") || label.contains("rndis") ||
+            label.contains("ncm") || label.contains("tether") { return .androidUSB }
+        if interfaceType == (kSCNetworkInterfaceTypeEthernet as String) || interfaceName.hasPrefix("en") ||
+            label.contains("ethernet") || label.contains("lan") || label.contains("ax88") ||
+            label.contains("realtek") || label.contains("usb 10/100") { return .ethernet }
         return .other
+    }
+
+    static func discoveryServices(system: [NetworkServiceEntry]?, legacy: [NetworkServiceEntry],
+                                  previous: [NetworkServiceEntry] = []) -> [NetworkServiceEntry] {
+        guard let system else { return legacy }
+        let current = Dictionary(grouping: system.filter(\.isEnabled), by: \.device)
+        let old = Dictionary(grouping: legacy.filter(\.isEnabled), by: \.device)
+        return system.map { service in
+            guard service.isEnabled, !service.device.isEmpty, current[service.device]?.count == 1 else { return service }
+            let matches = old[service.device] ?? []
+            // A transient helper failure must not change a selected device's
+            // policy key. Never reuse an alias on a renamed or replaced service.
+            let prior = previous.first { $0.device == service.device && $0.name == service.name &&
+                $0.hardwarePort == service.hardwarePort && $0.isEnabled }
+            guard matches.count <= 1, let alias = matches.first?.name ?? prior?.legacyName,
+                  !alias.isEmpty, alias != service.name,
+                  !system.contains(where: { $0.name == alias }),
+                  !legacy.contains(where: { $0.device != service.device && $0.name == alias }) else {
+                return service
+            }
+            var result = service
+            result.legacyName = alias
+            return result
+        }
     }
 
     // Read a fresh, complete snapshot before changing the service order. Text
@@ -344,8 +375,10 @@ public final class NetworkDiscovery {
             let interface = SCNetworkServiceGetInterface(service)
             let device = interface.flatMap { SCNetworkInterfaceGetBSDName($0) as String? }
             let port = interface.flatMap { SCNetworkInterfaceGetLocalizedDisplayName($0) as String? }
+            let type = interface.flatMap { SCNetworkInterfaceGetInterfaceType($0) as String? }
             result.append(NetworkServiceEntry(index: index + 1, name: name, hardwarePort: port ?? "",
-                                              device: device ?? "", isEnabled: SCNetworkServiceGetEnabled(service)))
+                                              device: device ?? "", isEnabled: SCNetworkServiceGetEnabled(service),
+                                              interfaceType: type))
         }
         return result
     }
